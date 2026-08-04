@@ -151,7 +151,7 @@ link_directories($ENV{INSTALL_PATH}/lib)
 # Set the output file for the shared library
 aux_source_directory(src_dyn DYN_DEVICE_SRCS)
 add_library(${SHARED_LIBRARY_OUTPUT_FILE} SHARED ${DYN_DEVICE_SRCS})
-set(BM1690_FAMILY bm1690 bm1690e sg2260e sg2260erv)
+set(BM1690_FAMILY bm1690 bm1690e sg2260e sg2260erv bm1684x2 bm1684x2rv)
 if(CMODEL)
   set(EX_LIB stdc++)
   if(${CHIP} IN_LIST BM1690_FAMILY)

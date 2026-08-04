@@ -117,6 +117,7 @@ class DeployTool:
         self.fuse_preprocess = args.fuse_preprocess
         self.aligned_input = args.aligned_input
         self.do_winograd = args.do_winograd
+        self.final_only = getattr(args, "final_only", False)
         self.module = MlirParser(args.mlir)
         self.module_name = self.module.module_name
         self.state = self.module.module_state
@@ -181,6 +182,8 @@ class DeployTool:
         self.tpu_mlir = "{}_tpu.mlir".format(self.prefix)
         self.tpu_opt_mlir = "{}_tpu_opt.mlir".format(self.prefix)
         self.final_mlir = "{}_final.mlir".format(self.prefix)
+        if getattr(args, "final_mlir", ""):
+            self.final_mlir = args.final_mlir
 
         self.trunc_final = args.trunc_final
         if self.trunc_final:
@@ -558,13 +561,16 @@ class DeployTool:
                     log_level="normal" if self.log_level == 0 else "simple",
                     disable_topo_sort=self.disable_topo_sort,
                     enable_affine=self.enable_affine,
-                    rvti=self.rvti)
+                    rvti=self.rvti,
+                    final_only=self.final_only)
+                if self.final_only:
+                    return patterns
                 if not self.skip_validation and self.do_validate:
                     self.validate_model()
 
             return patterns
         finally:
-            if self.chip != "cpu":
+            if self.chip != "cpu" and not self.final_only:
                 self.file_recorder.add_file(
                     bmodel=self.bmodel_path,
                     tensor_location=f"{self.bmodel_path}.json",
@@ -616,7 +622,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     # yapf: disable
     # ========== Basic Options ===========
-    parser.add_argument("--mlir", required=True, help="top mlir from model_transform.py")
+    parser.add_argument("--mlir", required=False,
+                        help="top mlir from model_transform.py (not needed with --codegen_only)")
     parser.add_argument("--chip", "--processor", required=True, type=str.lower,
                         choices=['bm1688', 'bm1684x', 'bm1684', 'bm1690', 'bm1690e', 'cv184x', 'sgtpuv8', 'sg2380',
                                  'cv84x6', 'cv183x', 'cv182x', 'cv181x', 'cv180x', 'cv190x', 'cv186x',
@@ -699,6 +706,15 @@ if __name__ == '__main__':
     # ========== Parallel Options ==============
     parser.add_argument("--num_device", default=1, type=int,
                         help="The number of devices to run for distributed computation.")
+    parser.add_argument("--final_only", action='store_true',
+                        help="run lowering + tpu->final and stop (skip codegen); "
+                        "used by the LLM tensor-parallel per-device deploy")
+    parser.add_argument("--codegen_only", action='store_true',
+                        help="skip lowering; codegen an existing (merged) final.mlir "
+                        "given by --final_mlir into --model bmodel")
+    parser.add_argument("--final_mlir", default="", type=str,
+                        help="with --final_only: output path for final.mlir; "
+                        "with --codegen_only: input (merged) final.mlir to codegen")
     parser.add_argument("--num_core", default=1, type=int,
                         help="The number of TPU cores used for parallel computation.")
     parser.add_argument("--group_by_cores", default="auto", type=str.lower,
@@ -826,6 +842,27 @@ if __name__ == '__main__':
         assert (0 and "Error! If not fuse_preprocess, customization_format shouldn't be set.")
     if args.rvti:
         args.dynamic = True
+
+    if args.codegen_only:
+        if not args.final_mlir:
+            parser.error("--codegen_only requires --final_mlir <merged final.mlir>")
+        if not args.model:
+            parser.error("--codegen_only requires --model <output bmodel>")
+        command_mem = {}
+        mlir_to_model(tpu_mlir=None,
+                      bmodel_path=args.model,
+                      final_mlir=args.final_mlir,
+                      dynamic=args.dynamic,
+                      embed_debug_info=args.debug,
+                      model_version=args.model_version,
+                      command_mem=command_mem,
+                      gdma_check=False,
+                      log_level="normal" if args.log_level == 0 else "simple",
+                      rvti=args.rvti,
+                      codegen_only=True)
+        exit(0)
+    if not args.mlir:
+        parser.error("--mlir is required (unless --codegen_only)")
     tool = DeployTool(args)
     # lowering to tpu/tosa
     if args.not_gen_bmodel:

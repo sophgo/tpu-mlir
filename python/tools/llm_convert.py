@@ -115,9 +115,16 @@ def find_converter_spec(model_type):
     raise RuntimeError("Unsupported model type: {}".format(model_type))
 
 
-def auto_out_dir(model_path, chip, quantize, llm_only=False):
+def auto_out_dir(model_path,
+                 chip,
+                 quantize,
+                 llm_only=False,
+                 distribute_strategy=None,
+                 num_device=1):
     base = os.path.basename(os.path.normpath(model_path)).lower()
     name = "./{}_{}_{}".format(base, chip, quantize)
+    if num_device > 1:
+        name += "_{}_{}".format(distribute_strategy, num_device)
     if llm_only:
         name += "_llm_only"
     return name
@@ -188,10 +195,13 @@ if __name__ == '__main__':
                         choices=["bm1684x", "bm1688", "cv186x", "bm1690", "cv84x6"],
                         help="chip type for bmodel")
     parser.add_argument('--num_device', type=int, default=1,
-                        help="num device for bmodel")
-    parser.add_argument('--distribute_strategy', type=str, default="tp",
+                        help="num device for multi-device TP/PP. Under TP, only "
+                             "block / block_cache (and block_prompt) deploys use "
+                             "it; embedding / lm_head / vit stay single-device. "
+                             "PP has no such restriction")
+    parser.add_argument('--distribute_strategy', type=str, default=None,
                         choices=["tp", "pp"],
-                        help="distribute strategy for bmodel, only used when num_device > 1")
+                        help="distribute strategy (tp/pp); only valid when --num_device > 1")
     parser.add_argument('--num_core', type=int, default=0, help="num cores for bmodel")
     parser.add_argument('-b', '--batch', type=int, default=1,
                         help='batch size for bmodel')
@@ -279,6 +289,12 @@ if __name__ == '__main__':
             "--vit_quantize int8 without --vit_calibration_table: ViT activation quantization "
             "will use default (uncalibrated) scales, so the resulting int8 ViT is approximate "
             "and not deploy-grade. Pass --vit_calibration_table for a real W8A8 ViT.")
+    if args.num_device > 1:
+        if args.distribute_strategy is None:
+            args.distribute_strategy = "tp"
+    elif args.distribute_strategy is not None:
+        raise ValueError("--distribute_strategy is only valid when --num_device > 1, got "
+                         "num_device={}".format(args.num_device))
     if args.seq_length <= 0:
         raise ValueError("seq_length must be positive, got: {}".format(args.seq_length))
     if args.use_history_kv:
@@ -307,7 +323,8 @@ if __name__ == '__main__':
     # Resolve out_dir before loading the model so --dry_run is fast.
     if args.out_dir is None:
         args.out_dir = auto_out_dir(args.model_path, args.chip, args.quantize,
-                                    getattr(args, "llm_only", False))
+                                    getattr(args, "llm_only", False), args.distribute_strategy,
+                                    args.num_device)
         print("Info: --out_dir not set, using '{}'".format(args.out_dir))
 
     is_gguf = os.path.isfile(args.model_path) and args.model_path.lower().endswith('.gguf')
@@ -392,6 +409,18 @@ if __name__ == '__main__':
 
     module_name, class_name, opts = find_converter_spec(model_type)
 
+    # Qwen3 TP
+    if (model_type == "qwen3" and args.distribute_strategy == "tp" and args.num_device > 1
+            and args.chip == "cv84x6"
+            and (module_name, class_name) == ("llm.LlmConverter", "LlmConverter")):
+        module_name, class_name = "llm.Qwen3TPConverter", "Qwen3TPConverter"
+
+    # Qwen3.5 TP
+    if (model_type in ("qwen3_5", "qwen3_5_moe") and args.distribute_strategy == "tp"
+            and args.num_device > 1 and args.chip == "cv84x6"
+            and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
+        module_name, class_name = "llm.Qwen3_5TPConverter", "Qwen3_5TPConverter"
+
     if args.max_pixels is None:
         default_shape = opts.get("default_max_shape", (768, 768))
         args.max_shape = [int(default_shape[0]), int(default_shape[1])]
@@ -416,11 +445,18 @@ if __name__ == '__main__':
 
     if args.dry_run:
         print("=== llm_convert dry-run ===")
-        for k in ("model_path", "model_type:" + model_type, "out_dir", "chip", "quantize",
-                  "seq_length", "max_input_length", "max_shape", "max_pixels", "num_device",
-                  "distribute_strategy", "num_core", "batch", "dynamic", "embedding_disk",
-                  "do_sample", "use_history_kv", "lora_max_rank", "symmetric", "vit_quantize",
-                  "vit_calibration_table", "llm_only", "mtp", "mtp_draft_len", "mtp_vocab_size"):
+        dry_keys = [
+            "model_path", "model_type:" + model_type, "out_dir", "chip", "quantize", "seq_length",
+            "max_input_length", "max_shape", "max_pixels", "num_device"
+        ]
+        if args.num_device > 1:
+            dry_keys.append("distribute_strategy")
+        dry_keys.extend([
+            "num_core", "batch", "dynamic", "embedding_disk", "do_sample", "use_history_kv",
+            "lora_max_rank", "symmetric", "vit_quantize", "vit_calibration_table", "llm_only",
+            "mtp", "mtp_draft_len", "mtp_vocab_size"
+        ])
+        for k in dry_keys:
             if ":" in k:
                 key, value = k.split(":", 1)
                 print("  {:<22} = {}".format(key, value))

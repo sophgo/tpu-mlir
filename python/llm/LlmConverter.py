@@ -34,6 +34,30 @@ class LlmConverter(BaseConverter):
     # Weight key name for the small attention mask
     ATTN_MASK_WEIGHT = "attention_mask.weight"
 
+    _TP_OUTER_ATTR_KEYS = (
+        "module.FLOPs",
+        "module.addr_mode",
+        "module.asymmetric",
+        "module.chip",
+        "module.cores",
+        "module.high_precision",
+        "module.mode",
+        "module.platform",
+        "module.q_group_size",
+        "module.q_symmetric",
+        "module.state",
+        "module.top_run_mode",
+    )
+    _TP_INNER_ATTR_KEYS = (
+        "module.coeff_addr",
+        "module.coeff_size",
+        "module.neuron_addr",
+        "module.neuron_size",
+        "module.dynamic_coeff_offset",
+        "module.io_addr",
+        "module.io_size",
+    )
+
     def __init__(self, args, config, loader=None):
         super().__init__()
         self.model_path = os.path.normpath(args.model_path)
@@ -128,6 +152,7 @@ class LlmConverter(BaseConverter):
         self.all_compiles = []
         self.all_bmodels = []
         self.all_bmodels_without_bytes = []
+        self.tp_blocks = []
         self.extern_block_weights = {}
         self.vit_quantize = None
         # Optional user override for the ViT quant mode ('auto' = detect from weights).
@@ -301,6 +326,39 @@ class LlmConverter(BaseConverter):
             return True
         return False
 
+    def _deploy_num_device(self, name: str) -> int:
+        if self.distribute_strategy == "tp" and self.num_device > 1:
+            if name.startswith(("block_", "block_cache_", "block_prompt_")):
+                return self.num_device
+            return 1
+        return self.num_device
+
+    def _is_tp_split_name(self, name: str) -> bool:
+        return False
+
+    def _deploy_common_flags(self,
+                             extra_args,
+                             symmetric: bool,
+                             dynamic: bool,
+                             force_dynamic: bool = False):
+        flags = list(extra_args)
+        if self.only_mlir:
+            # only_mlir contract: lower to *_tpu.mlir but skip bmodel codegen
+            # (some quant modes, e.g. Fp8MatMul, crash in codegen). model_deploy
+            # --not_gen_bmodel runs lowering() then exit(0) before build_model.
+            flags.append('--not_gen_bmodel')
+        flags.append('--high_precision')
+        if symmetric:
+            flags.append('--q_symmetric')
+        if force_dynamic or (dynamic and self.dynamic):
+            flags.append('--dynamic')
+        if self.debug:
+            flags.append('--debug')
+        if self.gen_test_input:
+            flags.append('--gen_test_input')
+        flags.append('--disable_gdma_check')
+        return flags
+
     def submit_deploy_task(self,
                            name: str,
                            extra_args=(),
@@ -320,6 +378,12 @@ class LlmConverter(BaseConverter):
         ``--quant_output``, ``--q_group_size``, ``--disable_layer_group``,
         ``--same_addr ...``, etc.
 
+        Under TP, ``--num_device`` is only emitted for block / block_cache /
+        block_prompt (see ``_deploy_num_device``); PP has no such restriction.
+
+        When ``_is_tp_split_name(name)`` is true the net is instead tensor-split
+        into per-device deploys (``_submit_tp_split_deploy``) and merged later.
+
         The boolean kwargs opt into the common conditional flags shared by
         most ``compile_*`` helpers:
 
@@ -329,6 +393,13 @@ class LlmConverter(BaseConverter):
         * ``addr_mode``       -> append ``--addr_mode {addr_mode}`` (``basic``
           by default; pass ``'io_alone'`` for cache-style layouts)
         """
+        if self._is_tp_split_name(name):
+            self._submit_tp_split_deploy(name,
+                                         extra_args,
+                                         symmetric=symmetric,
+                                         dynamic=dynamic,
+                                         addr_mode=addr_mode)
+            return
         deploy_args = [
             f'pushd {name} && ',
             'model_deploy.py',
@@ -338,28 +409,178 @@ class LlmConverter(BaseConverter):
             f'--addr_mode {addr_mode}',
         ]
         if multi_device:
-            deploy_args += [
-                f'--num_core {self.num_core}',
-                f'--num_device {self.num_device}',
-            ]
-        deploy_args += list(extra_args)
-        if self.only_mlir:
-            # only_mlir contract: lower to *_tpu.mlir but skip bmodel codegen
-            # (some quant modes, e.g. Fp8MatMul, crash in codegen). model_deploy
-            # --not_gen_bmodel runs lowering() then exit(0) before build_model.
-            deploy_args.append('--not_gen_bmodel')
-        deploy_args.append('--high_precision')
-        if symmetric:
-            deploy_args.append('--q_symmetric')
-        if force_dynamic or (dynamic and self.dynamic):
-            deploy_args.append('--dynamic')
-        if self.debug:
-            deploy_args.append('--debug')
-        if self.gen_test_input:
-            deploy_args.append('--gen_test_input')
-        deploy_args.append('--disable_gdma_check')
+            deploy_args.append(f'--num_core {self.num_core}')
+            num_device = self._deploy_num_device(name)
+            if num_device > 1:
+                deploy_args.append(f'--num_device {num_device}')
+        deploy_args += self._deploy_common_flags(extra_args,
+                                                symmetric,
+                                                dynamic,
+                                                force_dynamic=force_dynamic)
         deploy_args.append('&& popd')
         self.add_task(deploy_args, f"{name}.log")
+
+    def _submit_tp_split_deploy(self, name, extra_args, *, symmetric, dynamic, addr_mode):
+        """Front-end tensor-parallel: enqueue N per-device ``--final_only`` deploys
+        (one per rank) instead of a single merged deploy.
+
+        Each device is a normal single-module ``model_deploy.py`` run over
+        ``{name}_dev{r}.mlir`` that stops at ``final.mlir`` (skips codegen). The N
+        per-device finals are merged into one multi-submodule ``{name}_final.mlir``
+        and codegen'd once in ``_tp_merge_all`` (run after these deploys finish).
+        """
+        N = self.num_device
+        # record (name, is_dynamic) so the codegen round matches each net's
+        # per-device deploy (prefill blocks are dynamic, cache blocks static).
+        is_dynamic = bool(dynamic and self.dynamic)
+        self.tp_blocks.append((name, is_dynamic))
+        common = self._deploy_common_flags(extra_args, symmetric, dynamic)
+        for r in range(N):
+            deploy_args = [
+                f'pushd {name} && ',
+                'model_deploy.py',
+                f'--mlir {name}_dev{r}.mlir',
+                f'--chip {self.chip}',
+                f'--model {name}_dev{r}.bmodel',
+                f'--addr_mode {addr_mode}',
+                f'--num_core {self.num_core}',
+                f'--num_device {N}',
+                '--final_only',
+                f'--final_mlir {name}_dev{r}_final.mlir',
+            ]
+            deploy_args += common
+            deploy_args.append('&& popd')
+            self.add_task(deploy_args, f"{name}_dev{r}.log")
+
+    def _tp_merge_all(self):
+        """After the per-device ``--final_only`` deploys finish, merge each TP
+        net's N per-device finals into one multi-submodule ``{name}_final.mlir``
+        (+ merged weight npz) and enqueue a single ``--codegen_only`` deploy per
+        net. The caller runs a second ``execute_tasks()`` round for the codegens.
+        """
+        for name, is_dynamic in self.tp_blocks:
+            self._tp_merge_device_finals(name)
+            deploy_args = [
+                f'pushd {name} && ',
+                'model_deploy.py',
+                f'--chip {self.chip}',
+                f'--model {name}.bmodel',
+                '--codegen_only',
+                f'--final_mlir {name}_final.mlir',
+            ]
+            if is_dynamic:
+                deploy_args.append('--dynamic')
+            if self.debug:
+                deploy_args.append('--debug')
+            deploy_args.append('--disable_gdma_check')
+            deploy_args.append('&& popd')
+            self.add_task(deploy_args, f"{name}_codegen.log")
+
+    def _tp_merge_device_finals(self, name):
+        """Merge the N single-module (``@main``) per-device finals of ``name`` into
+        one multi-submodule ``{name}_final.mlir`` (+ merged weight npz) laid out as
+        codegen expects::
+
+            module @NAME {<outer: chip/mode/devices/state/weight_file/inputs/outputs>} {
+              module @NAME_dev0 {device_id=0, step=0, <addr attrs>} { @main }
+              module @NAME_dev1 {device_id=1, step=0, <addr attrs>} { @main }
+            }
+        """
+        from utils.mlir_parser import MlirParser
+        N = self.num_device
+        dev_finals = [f"{name}_dev{r}_final.mlir" for r in range(N)]
+        out_mlir = f"{name}_final.mlir"
+        out_weight = f"{name}_final_weights.npz"
+
+        def in_dir(p):
+            return os.path.join(name, p)
+
+        # 1) merge weight npzs referenced by each dev final's module.weight_file.
+        merged = {}
+        for r, f in enumerate(dev_finals):
+            with open(in_dir(f)) as fh:
+                head = fh.read()
+            m = re.search(r'module\.weight_file\s*=\s*"([^"]*)"', head)
+            if not m:
+                continue
+            npz = m.group(1)
+            if not os.path.exists(in_dir(npz)):
+                raise FileNotFoundError(f"weight npz '{npz}' referenced by {name}/{f} not found")
+            data = np.load(in_dir(npz))
+            for k in data.files:
+                new_k = k if re.search(r'\.dev\d+', k) else f"{k}.dev{r}"
+                if new_k in merged:
+                    raise RuntimeError(f"weight key collision '{new_k}' while merging {name}/{f}; "
+                                       f"check TP weight naming")
+                merged[new_k] = data[k]
+        np.savez(in_dir(out_weight), **merged)
+
+        # 2) net-level inputs/outputs (skipped by the per-device deploys) -- take
+        #    from the parsed dev0 top mlir; identical across devices.
+        top0 = MlirParser(in_dir(f"{name}_dev0.mlir"))
+        input_names = [op.name for op in top0.inputs]
+        output_names = top0.get_output_op_names()
+        keep_loc_names = set(input_names)
+        in_attr = ", ".join(f'"{n}"' for n in input_names)
+        out_attr = ", ".join(f'"{n}"' for n in output_names)
+
+        # 3) stitch: split each dev final's attrs into outer/inner, rename loc
+        #    aliases per rank, move alias defs to the end.
+        alias_defs = []
+        module_blocks = []
+        outer_attr_map = None
+        for r, f in enumerate(dev_finals):
+            with open(in_dir(f)) as fh:
+                txt = fh.read()
+
+            def _loc_repl(mo, _r=r):
+                name = mo.group(1)
+                if name in keep_loc_names or re.search(r'\.dev\d+', name):
+                    return mo.group(0)
+                return f'loc("{name}.dev{_r}")'
+
+            txt = re.sub(r'loc\("([^"]+)"\)', _loc_repl, txt)
+            m = re.search(r'module @("?)[^"\n]*\1 attributes \{([^}]*)\}', txt)
+            attr_items = [a.strip() for a in (m.group(2) if m else "").split(',') if a.strip()]
+
+            def key_of(item):
+                return item.split('=', 1)[0].strip()
+
+            if outer_attr_map is None:
+                outer = [a for a in attr_items if key_of(a) in self._TP_OUTER_ATTR_KEYS]
+                outer.append(f'module.devices = {N} : i64')
+                outer.append(f'module.inputs = [{in_attr}]')
+                outer.append(f'module.outputs = [{out_attr}]')
+                outer.append(f'module.weight_file = "{out_weight}"')
+                outer_attr_map = ", ".join(outer)
+            inner = [a for a in attr_items if key_of(a) in self._TP_INNER_ATTR_KEYS]
+            inner = [f'module.device_id = {r} : i64', 'module.step = 0 : i64'] + inner
+            inner_attrs = ", ".join(inner)
+
+            # rename #loc aliases per rank so they don't collide
+            txt = re.sub(r'#loc(\d*)\b', lambda mo, r=r: f'#d{r}loc{mo.group(1)}', txt)
+            body_lines, defs = [], []
+            for line in txt.splitlines():
+                if re.match(r'\s*#d\d+loc\d*\s*=', line):
+                    defs.append(line.strip())
+                else:
+                    body_lines.append(line)
+            block = "\n".join(body_lines).strip()
+            # replace the whole inner module attribute list with the split-out set
+            block = re.sub(r'module @("?)[^"\n]*\1 attributes \{[^}]*\}',
+                           f'module @"{name}_dev{r}" attributes {{{inner_attrs}}}',
+                           block,
+                           count=1)
+            module_blocks.append(block)
+            alias_defs.extend(defs)
+
+        parts = [f'module @"{name}" attributes {{{outer_attr_map}}} {{']
+        for block in module_blocks:
+            parts.append("\n".join("  " + ln for ln in block.splitlines()))
+        parts.append('}')
+        parts.extend(alias_defs)  # #loc aliases at the end, like top/tpu mlir
+        with open(in_dir(out_mlir), "w") as fh:
+            fh.write("\n".join(parts) + "\n")
 
     def gen_all_mlir(self):
         if self.do_vit:
@@ -535,112 +756,6 @@ class LlmConverter(BaseConverter):
                            ip=mlir_gen.insert_point).output
         return new_op
 
-    def unpack_weights(self, qweight, qzeros, bits, quant_mode, path):
-        dtype = np.int32
-        compress_ratio = 32 // bits
-        mask = 0xF if bits == 4 else 0xFF
-        K, N = qweight.shape
-        Kz, Nz = qzeros.shape
-        unpacked_zeros = np.zeros((Kz, Nz * compress_ratio), dtype=np.uint8)
-        unpack_mlp_weights = False
-        if self.fused_mlp:
-            if self.model_info.weights[LlmList.MLP_GATE] in path or self.model_info.weights[
-                    LlmList.MLP_UP] in path or self.model_info.weights[LlmList.MLP_DOWN] in path:
-                unpack_mlp_weights = True
-
-        if quant_mode == "gptq":
-            unpacked_weights = np.zeros((K * compress_ratio, N), dtype=dtype)
-            pack_int8_weights = np.zeros((K * compress_ratio // 2, N), dtype=np.uint8)
-            order_map = [i for i in range(compress_ratio)]
-            for row in range(unpacked_weights.shape[0]):
-                i = order_map[row % compress_ratio]
-                unpacked_weights[row, :] = (qweight[row // compress_ratio, :] >> (bits * i)) & mask
-                if bits == 4:
-                    if row % 2 == 0:
-                        pack_int8_weights[row // 2, :] = unpacked_weights[row, :]
-                    else:
-                        pack_int8_weights[
-                            row //
-                            2, :] = unpacked_weights[row, :] << 4 | pack_int8_weights[row // 2, :]
-        elif quant_mode == "awq":
-            unpacked_weights = np.zeros((K, N * compress_ratio), dtype=dtype)
-            pack_int8_weights = np.zeros((K // 2, N * compress_ratio), dtype=np.uint8)
-            order_map = [0, 4, 1, 5, 2, 6, 3, 7]
-            for col in range(unpacked_weights.shape[1]):
-                i = order_map[col % compress_ratio]
-                unpacked_weights[:, col] = (qweight[:, col // compress_ratio] >> (bits * i)) & mask
-            if bits == 4:
-                for row in range(unpacked_weights.shape[0]):
-                    if row % 2 == 0:
-                        pack_int8_weights[row // 2, :] = unpacked_weights[row, :]
-                    else:
-                        pack_int8_weights[
-                            row //
-                            2, :] = unpacked_weights[row, :] << 4 | pack_int8_weights[row // 2, :]
-        else:
-            raise NotImplementedError(f"Not support now: {quant_mode}")
-
-        for col in range(unpacked_zeros.shape[1]):
-            i = order_map[col % compress_ratio]
-            unpacked_zeros[:, col] = (qzeros[:, col // compress_ratio] >> (bits * i)) & mask
-
-        if bits == 8:
-            pack_int8_weights = unpacked_weights.astype("uint8")
-
-        if unpack_mlp_weights:
-            pack_int8_zeros = np.zeros((Kz // 2, Nz * compress_ratio), dtype=np.uint8)
-            if quant_mode == "gptq":
-                unpacked_zeros += 1
-            if bits == 4:
-                for row in range(unpacked_zeros.shape[0]):
-                    if row % 2 == 0:
-                        pack_int8_zeros[row // 2, :] = unpacked_zeros[row, :]
-                    else:
-                        pack_int8_zeros[row //
-                                        2, :] = unpacked_zeros[row, :] << 4 | pack_int8_zeros[row //
-                                                                                              2, :]
-            return unpacked_weights, pack_int8_weights, pack_int8_zeros
-
-        if quant_mode == "gptq":
-            return unpacked_weights, pack_int8_weights, unpacked_zeros + 1
-        else:
-            return unpacked_weights, pack_int8_weights, unpacked_zeros
-
-    def decompressed_weights(self, weight_packed, weight_scale, qzeros):
-        N, K = weight_packed.shape
-        Ns, Ks = weight_scale.shape
-        assert (N == Ns)
-        bits = self.quant_bits
-        compress_ratio = 32 // bits
-        mask = 0xF if bits == 4 else 0xFF
-        unpacked_weights = np.zeros((N, K * compress_ratio), dtype=np.int32)
-        pack_int8_weights = np.zeros((N, K * compress_ratio // 2), dtype=np.uint8)
-        unpacked_zeros = np.zeros((Ns, Ks), dtype=np.uint8)
-        order_map = [i for i in range(compress_ratio)]
-        for row in range(unpacked_weights.shape[1]):
-            i = order_map[row % compress_ratio]
-            unpacked_weights[:, row] = (weight_packed[:, row // compress_ratio] >>
-                                        (bits * i)) & mask
-            if bits == 4:
-                if row % 2 == 0:
-                    pack_int8_weights[:, row // 2] = unpacked_weights[:, row]
-                else:
-                    pack_int8_weights[:, row //
-                                      2] = unpacked_weights[:, row] << 4 | pack_int8_weights[:,
-                                                                                             row //
-                                                                                             2]
-        if qzeros is not None:
-            for col in range(unpacked_zeros.shape[0]):
-                i = order_map[col % compress_ratio]
-                unpacked_zeros[col, :] = (qzeros[col // compress_ratio, :] >> (bits * i)) & mask
-        else:
-            # fill for zero points
-            unpacked_zeros.fill((1 << (bits - 1)))
-
-        if bits == 8:
-            pack_int8_weights = unpacked_weights.astype("uint8")
-        return unpacked_weights, pack_int8_weights, unpacked_zeros
-
     def init_config(self):
         c = self.model_info.config
         self.num_layers = getattr(self.llm_config, c.num_hidden_layers)
@@ -774,12 +889,13 @@ class LlmConverter(BaseConverter):
         lmhead = self.model_info.weights[LlmList.LMHEAD]
         lmhead_path = lmhead + ".weight"
         norm = self.model_info.weights[LlmList.NORM]
-        norm_path = norm + ".weight"
         if self.tie_word_embeddings:
             lmhead_data = embedding_data
         else:
             lmhead_data = self.model.read(lmhead_path)
         lmhead_weights = {lmhead_path: lmhead_data}
+        if self.num_device > 1 and self.model.is_exist(norm + ".weight"):
+            self.set_common_weight(norm, lmhead_weights, self.rmsnorm_type)
         lmhead_npz = "lm_head_top_weights.npz"
         np.savez(lmhead_npz, **lmhead_weights)
 
@@ -883,7 +999,6 @@ class LlmConverter(BaseConverter):
                                           loc=self.get_loc(lmhead + ".scale", lmhead_mlir),
                                           ip=lmhead_mlir.insert_point).output
             if self.num_device > 1:
-                weight_op = lmhead_mlir.create_weight_op(norm_path, [1, self.hidden_size])
                 input_op = self.rms_norm(lmhead_mlir, input_op, norm)
 
             # weight stays [vocab, H] as the left operand so its memory layout is
@@ -2882,7 +2997,7 @@ class LlmConverter(BaseConverter):
         total_bytes = 0
         for bmodel in self.all_bmodels:
             bmodel_list += [bmodel]
-            total_bytes += os.path.getsize(bmodel)
+            total_bytes += os.path.getsize(bmodel) * self.num_device
         for bmodel in self.all_bmodels_without_bytes:
             bmodel_list += [bmodel]
 
@@ -2972,6 +3087,10 @@ class LlmConverter(BaseConverter):
         for func in secondary_compiles:
             func()
         self.execute_tasks()
+
+        if self.tp_blocks:
+            self._tp_merge_all()
+            self.execute_tasks()
 
         # Combine all bmodel files
         if not self.only_mlir:

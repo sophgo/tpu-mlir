@@ -16,10 +16,10 @@ from .LlmLoad import LlmLoad
 # Define LlmInfo function since it's not defined in LlmInfo.py
 def LlmInfo(llm_type: str):
     """Get ModelInfo for the given LLM type.
-    
+
     Args:
         llm_type: One of the LlmType values
-        
+
     Returns:
         ModelInfo instance for the given LLM type
     """

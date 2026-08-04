@@ -688,6 +688,7 @@ def tpu_ada_options(
     use_io_alone_config: str = "",
     disable_topo_sort: bool = False,
     enable_affine: bool = False,
+    skip_dev_parallel: bool = False,
 ):
     topo_sort_param = ""
     if not disable_topo_sort:
@@ -716,7 +717,7 @@ def tpu_ada_options(
         loc_param = ','.join(trunc_final)
         trunc_param += f"--trunc-layer=\"cutLocs={loc_param}\""
 
-    distribute_param = f"--dev-parallel"
+    distribute_param = "" if skip_dev_parallel else "--dev-parallel"
     parallel_param = f"--core-parallel"
 
     op_divide_param = ""
@@ -1000,82 +1001,92 @@ def mlir_to_model(
     lghash_dir: str = "",
     enable_affine: bool = False,
     rvti: bool = False,
+    final_only: bool = False,
+    codegen_only: bool = False,
 ):
+    # final_only : run tpu_mlir -> final_mlir (tpu_opt + tpu_ada), skip codegen.
+    # codegen_only: skip tpu->final, just codegen an existing final_mlir -> bmodel.
     if command_mem is None:
         command_mem = {}
-    cmd = ["tpuc-opt", tpu_mlir]
-    debug_cmd = f"--debug_cmd={debug_info}"
-    options = tpu_opt_options(
-        quant_input, quant_output, quant_input_list, quant_output_list, quant_output_bf16=quant_output_bf16, quant_input_int8=quant_input_int8, quant_output_int8=quant_output_int8
-    )
-    cmd.extend(options)
-
-    # yapf: enable
-
-    if embed_debug_info:
-        tpu_opt_mlir = final_mlir[:-10] + "tpu_opt.mlir"
-        # save the optimized tpu.mlir
-        cmd.extend(["-o", tpu_opt_mlir, debug_cmd])
-        _os_system(cmd, log_level=log_level)
-        command_mem["tpu_opt"] = " ".join(cmd)
-        cmd = ["tpuc-opt", tpu_opt_mlir]
-
-    options = tpu_ada_options(dynamic=dynamic,
-                              disable_layer_group=disable_layer_group,
-                              opt=opt,
-                              merge_weight=merge_weight,
-                              op_divide=op_divide,
-                              group_by_cores=group_by_cores,
-                              compress_mode=compress_mode,
-                              trunc_final=trunc_final,
-                              opt_post_processor=opt_post_processor,
-                              weight_deduplicate=weight_deduplicate,
-                              lg_debugger=lg_debugger,
-                              disable_group_overlap=(time_fixed_subnet != None),
-                              layer_group_config=layer_group_config,
-                              enable_lghash=enable_lghash,
-                              lghash_dir=lghash_dir,
-                              iomem_set=iomem_set,
-                              same_addr=same_addr,
-                              save_io_alone_config=save_io_alone_config,
-                              use_io_alone_config=use_io_alone_config,
-                              disable_topo_sort=disable_topo_sort,
-                              enable_affine=enable_affine)
-    cmd.extend(options)
-
-    cmd.extend(["-o", final_mlir])
     log_file = ""
-    if count_patterns:
-        assert not debug_info and "patterns_count is not allowed to be used with debug_cmd"
-        log_file = "tpu_patterns.log"
-        cmd.extend([
-            "-debug-only=pattern-application,dialect-conversion,greedy-rewriter",
-            "> {} 2>&1".format(log_file)
-        ])
-    else:
-        cmd.extend([debug_cmd])
-
-    if log_level == "quiet":
-        cmd.extend(["> /dev/null"])
-    elif log_level == "only-layer-group":
-        cmd.extend(["--debug-only=layer-group,LayerGroupUtil"])
-        cmd.insert(2, '--init="level=2"')
-    elif log_level == "simple":
-        cmd.insert(2, '--init="level=1"')
-
-    _os_system(cmd, log_level=log_level)
-
-    if time_fixed_subnet:
-        command_mem["final_cut"] = " ".join(cmd)
-        cmd = ["tpuc-opt", final_mlir]
-        options = time_fixed_subnet_options(time_fixed_subnet, subnet_params, layer_group_cache)
+    if not codegen_only:
+        cmd = ["tpuc-opt", tpu_mlir]
+        debug_cmd = f"--debug_cmd={debug_info}"
+        options = tpu_opt_options(
+            quant_input, quant_output, quant_input_list, quant_output_list, quant_output_bf16=quant_output_bf16, quant_input_int8=quant_input_int8, quant_output_int8=quant_output_int8
+        )
         cmd.extend(options)
-        final_cut_mlir = final_mlir.replace("final.mlir", "final_cut.mlir")
-        cmd.extend(["-o", final_cut_mlir])
-        _os_system(cmd)
-        final_mlir = final_cut_mlir
 
-    command_mem["final"] = " ".join(cmd)
+        # yapf: enable
+
+        if embed_debug_info:
+            tpu_opt_mlir = final_mlir[:-10] + "tpu_opt.mlir"
+            # save the optimized tpu.mlir
+            cmd.extend(["-o", tpu_opt_mlir, debug_cmd])
+            _os_system(cmd, log_level=log_level)
+            command_mem["tpu_opt"] = " ".join(cmd)
+            cmd = ["tpuc-opt", tpu_opt_mlir]
+
+        options = tpu_ada_options(dynamic=dynamic,
+                                  disable_layer_group=disable_layer_group,
+                                  opt=opt,
+                                  merge_weight=merge_weight,
+                                  op_divide=op_divide,
+                                  group_by_cores=group_by_cores,
+                                  compress_mode=compress_mode,
+                                  trunc_final=trunc_final,
+                                  opt_post_processor=opt_post_processor,
+                                  weight_deduplicate=weight_deduplicate,
+                                  lg_debugger=lg_debugger,
+                                  disable_group_overlap=(time_fixed_subnet != None),
+                                  layer_group_config=layer_group_config,
+                                  enable_lghash=enable_lghash,
+                                  lghash_dir=lghash_dir,
+                                  iomem_set=iomem_set,
+                                  same_addr=same_addr,
+                                  save_io_alone_config=save_io_alone_config,
+                                  use_io_alone_config=use_io_alone_config,
+                                  disable_topo_sort=disable_topo_sort,
+                                  enable_affine=enable_affine,
+                                  skip_dev_parallel=final_only)
+        cmd.extend(options)
+
+        cmd.extend(["-o", final_mlir])
+        if count_patterns:
+            assert not debug_info and "patterns_count is not allowed to be used with debug_cmd"
+            log_file = "tpu_patterns.log"
+            cmd.extend([
+                "-debug-only=pattern-application,dialect-conversion,greedy-rewriter",
+                "> {} 2>&1".format(log_file)
+            ])
+        else:
+            cmd.extend([debug_cmd])
+
+        if log_level == "quiet":
+            cmd.extend(["> /dev/null"])
+        elif log_level == "only-layer-group":
+            cmd.extend(["--debug-only=layer-group,LayerGroupUtil"])
+            cmd.insert(2, '--init="level=2"')
+        elif log_level == "simple":
+            cmd.insert(2, '--init="level=1"')
+
+        _os_system(cmd, log_level=log_level)
+
+        if time_fixed_subnet:
+            command_mem["final_cut"] = " ".join(cmd)
+            cmd = ["tpuc-opt", final_mlir]
+            options = time_fixed_subnet_options(time_fixed_subnet, subnet_params, layer_group_cache)
+            cmd.extend(options)
+            final_cut_mlir = final_mlir.replace("final.mlir", "final_cut.mlir")
+            cmd.extend(["-o", final_cut_mlir])
+            _os_system(cmd)
+            final_mlir = final_cut_mlir
+
+        command_mem["final"] = " ".join(cmd)
+
+    if final_only:
+        return get_matched_patterns(log_file)
+
     # compile ppl code
     # build_ppl()
 

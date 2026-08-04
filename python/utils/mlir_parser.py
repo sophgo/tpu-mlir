@@ -336,6 +336,20 @@ class MlirParser:
                 return op.type
         return None
 
+    def get_output_op_names(self):
+        if not self.return_op:
+            return []
+        names = []
+        for opd in self.return_op.operands:
+            for op in self.body.operations:
+                if op == self.return_op:
+                    continue
+                if opd in op.results:
+                    idx = list(op.results).index(opd)
+                    names.append(Operation.outputs(op)[idx])
+                    break
+        return names
+
     # the func is to get a dict with output names and corresponding shapes
     def get_output_op_names_n_shapes(self):
         if not self.return_op:
