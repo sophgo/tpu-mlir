@@ -3,7 +3,7 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 # PPL compiler version and download URL
 # Update these when a new PPL release is needed
-PPL_URL="/toolchains/tpu_mlir/ppl_v1.7.279-gb14af6be-20261013.tar.gz"
+PPL_URL="/toolchains/tpu_mlir/ppl_v1.7.315-g5f916e67-20261118.tar.gz"
 
 function usage() {
   echo "Usage: $0 [ppl|cross-gcc|all] [--dir PATH]"
@@ -14,8 +14,17 @@ function usage() {
   echo "  all         Download everything (default when no target is specified)"
   echo ""
   echo "Options:"
-  echo "  --dir PATH  Set download directory (default: \$DIR/cross_toolchains)"
-  echo "  -h, --help  Show this help message"
+  echo "  --dir PATH             Set download directory (default: \$DIR/cross_toolchains)"
+  echo "  --print-ppl-version    Print the PPL version pinned by PPL_URL and exit"
+  echo "  -h, --help             Show this help message"
+}
+
+# Derive the expected PPL version from PPL_URL so the URL stays the single
+# source of truth (e.g. .../ppl_v1.7.315-g5f916e67-20261118.tar.gz -> v1.7.315-...).
+function ppl_url_version() {
+  local ppl_package="${PPL_URL##*/}"
+  local ppl_version="${ppl_package#ppl_}"
+  printf '%s\n' "${ppl_version%.tar.gz}"
 }
 
 # Print the top-level directory name of a tarball, or return 1 if it cannot be
@@ -63,8 +72,8 @@ function download_toolchain() {
 
 function download_ppl() {
   local ppl_package="${PPL_URL##*/}"
-  local ppl_version="${ppl_package#ppl_}"
-  ppl_version="${ppl_version%.tar.gz}"
+  local ppl_version
+  ppl_version=$(ppl_url_version)
   local ppl_dir="ppl_compile"
   if [ -d "${ppl_dir}" ]; then
     local current_version=""
@@ -133,6 +142,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
       usage
+      exit 0
+      ;;
+    --print-ppl-version)
+      ppl_url_version
       exit 0
       ;;
     --dir)

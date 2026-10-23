@@ -2208,6 +2208,165 @@ def fp8matmul(
     return output
 
 
+# fp4 (e2m1) magnitudes. Code i is +FP4_E2M1_MAG[i] and code i + 8 is its
+# negation, which is the layout lib/Support/Float4.cpp and the bm1684x2 cast
+# both use.
+FP4_E2M1_MAG = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+FP4_E2M1_MAX = 6.0
+# Smallest positive fp8e4m3 subnormal, 2^-9. A block whose scale lands below it
+# would store the byte 0 and dequantize to 0, so it is floored instead.
+F8E4M3_MIN = 2.0**-9
+
+
+def _f32_to_f4e2m1_rne(x: np.ndarray) -> np.ndarray:
+    """fp32 -> fp4 e2m1 code, round half to even, matching the device cast."""
+    x = np.asarray(x, dtype=np.float32)
+    diff = np.abs(np.abs(x)[..., None] - FP4_E2M1_MAG)
+    nearest = diff == diff.min(axis=-1, keepdims=True)
+    # e2m1 alternates mantissa 0/1 with magnitude, so half-to-even on an exact
+    # midpoint means "take the even code of the tied pair".
+    even = nearest & ((np.arange(8) % 2) == 0)
+    code = np.where(even.any(axis=-1), even.argmax(axis=-1),
+                    nearest.argmax(axis=-1)).astype(np.uint8)
+    return np.where(np.signbit(x), code + 8, code).astype(np.uint8)
+
+
+def _f8e4m3_to_f32(code: np.ndarray) -> np.ndarray:
+    """fp8e4m3 byte -> fp32, the inverse of fp32_to_fp8(x, "e4m3")."""
+    code = np.asarray(code, dtype=np.uint8)
+    sign = np.where(code & 0x80, -1.0, 1.0).astype(np.float32)
+    exponent = ((code >> 3) & 0x0F).astype(np.int32)
+    mantissa = (code & 0x07).astype(np.float32)
+    normal = (1.0 + mantissa / 8.0) * np.power(np.float32(2.0), (exponent - 7).astype(np.float32))
+    subnormal = mantissa * np.float32(F8E4M3_MIN)
+    return (sign * np.where(exponent == 0, subnormal, normal)).astype(np.float32)
+
+
+def _e8m0_ceil_log2(s: np.ndarray) -> np.ndarray:
+    """ceil(log2(s)) as an e8m0 exponent, clamped to the [-127, 126] range.
+
+    Read off the fp32 bit pattern so it is exact: floor from the exponent field,
+    plus one when any mantissa bit is set. Ceil rather than round keeps s/2^e in
+    (0.5, 1], so a value divided by the stored scale can never exceed fp4 max and
+    the codes cannot saturate. 0xFF is e8m0's NaN, hence the upper clamp.
+    """
+    s = np.asarray(s, dtype=np.float32)
+    bits = s.view(np.uint32).astype(np.int64)
+    exponent = ((bits >> 23) & 0xFF).astype(np.int32) - 127
+    exponent = np.where((bits & 0x7FFFFF) != 0, exponent + 1, exponent)
+    return np.clip(exponent, -127, 126).astype(np.int32)
+
+
+def fp4_block_quantize(weight: np.ndarray, block_size: int = 32, scale_dtype: str = "e4m3"):
+    """Quantize a [N, K] fp32 weight to packed fp4 plus one scale byte per block.
+
+    Returns (packed, scale): packed is uint8 [N, K // 2] with the low nibble
+    holding the even k, scale is uint8 [N, K // block_size].
+
+    The stored scale is the block's own dequant factor - there is deliberately no
+    weight side global scale, because dyn_bq_mm2_fp4 has a single global_x_scale
+    that belongs to the activation and is cancelled again by the instruction's
+    requant operand, so a second one would show up in the result. Codes are
+    divided by the *stored* scale rather than the pre-rounding one, so
+    weight ~= code * scale holds for the bytes exactly as written to the bmodel.
+    """
+    w = np.asarray(weight, dtype=np.float32)
+    assert w.ndim == 2, f"weight must be [N, K], got shape {w.shape}"
+    N, K = w.shape
+    assert block_size in (16, 32, 64, 128), f"block_size must be 16/32/64/128, got {block_size}"
+    assert K % block_size == 0, f"K={K} must be a multiple of block_size={block_size}"
+    groups = K // block_size
+    blocks = w.reshape(N, groups, block_size)
+    amax = np.abs(blocks).max(axis=-1)
+    s = (amax / np.float32(FP4_E2M1_MAX)).astype(np.float32)
+
+    if scale_dtype == "e8m0":
+        exponent = _e8m0_ceil_log2(s)
+        scale_byte = (exponent + 127).astype(np.uint8)
+        scale_value = np.power(np.float32(2.0), exponent.astype(np.float32)).astype(np.float32)
+    elif scale_dtype == "e4m3":
+        s = np.maximum(s, np.float32(F8E4M3_MIN))
+        scale_byte = fp32_to_fp8(s, "e4m3")
+        scale_value = _f8e4m3_to_f32(scale_byte)
+    else:
+        raise ValueError(f"scale_dtype must be 'e4m3' or 'e8m0', got {scale_dtype}")
+
+    # Row by row so the (..., 8) distance table in the encoder stays small.
+    codes = np.empty((N, K), dtype=np.uint8)
+    for n in range(N):
+        quantized = blocks[n] / scale_value[n][..., None]
+        codes[n] = _f32_to_f4e2m1_rne(quantized).reshape(K)
+    packed = (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8)
+    return packed, scale_byte
+
+
+@auto_name()
+@annotation_check
+@assert_with_out_name
+def dyn_bq_mm2_fp4(
+    input: Tensor,
+    weight: Tensor,
+    block_size: int = 32,
+    scale_dtype: str = 'e4m3',
+    global_x_scale: float = 1.0,
+    ktile: int = 0,
+    out_dtype: str = 'float16',
+    out_name: str = None,
+):
+    """W4A4 block-quantized matmul, cv84x6 (bm1684x2) only.
+
+    out[M, N] = dynquant_fp4(input[M, K]) . weight[N, K], where the activation is
+    quantized to fp4 on device per K block and the weight arrives pre-quantized.
+    weight is fp32 here and gets packed by fp4_block_quantize(); the output dtype
+    follows the deploy mode (f16 -> fp16, bf16 -> bf16) as for fp8matmul.
+
+    block_size: the fp4 quantization block, 16/32/64/128, must divide K.
+    scale_dtype: 'e4m3' stores the block scale as fp8e4m3, 'e8m0' as an unsigned
+        exponent (value 2^(byte-127), the OCP MXFP4 format). e8m0 is exact and
+        reproduces bit for bit; e4m3 is closer to NVFP4 but its on-device
+        reciprocal is iterative, so exact fp4 midpoints may round either way.
+    global_x_scale: positions the activation block scales inside the scale dtype's
+        dynamic range. It is cancelled by the requant operand, so it does not
+        change the result, only how much of the fp4 range gets used. Leave it at
+        1.0 unless a block absmax can fall below 6 * 2^-9 (~0.012 for e4m3),
+        where the stored scale would flush to zero and drop that block.
+    ktile: K tile for the on-device quantization chunk; 0 picks the largest one
+        that still fits LMEM.
+    """
+    assert input.dtype in ["float32", "float16"], \
+        f"input must be float32 or float16, got {input.dtype}"
+    assert weight.dtype == "float32", f"weight must be float32, got {weight.dtype}"
+    assert out_dtype in ["float32", "float16"], \
+        f"out_dtype must be float32 or float16, got {out_dtype}"
+    assert block_size in (16, 32, 64, 128), f"block_size must be 16/32/64/128, got {block_size}"
+    assert scale_dtype in ("e4m3", "e8m0"), f"scale_dtype must be e4m3 or e8m0, got {scale_dtype}"
+    assert global_x_scale > 0, f"global_x_scale must be > 0, got {global_x_scale}"
+
+    packed, scale = fp4_block_quantize(weight.buffer, block_size, scale_dtype)
+    N, K_half = packed.shape
+    w_fp4 = Tensor(shape=[N, K_half],
+                   name=weight.name + "_fp4",
+                   ttype="coeff",
+                   data=packed,
+                   dtype="uint8")
+    w_scale = Tensor(shape=list(scale.shape),
+                     name=weight.name + "_scale",
+                     ttype="coeff",
+                     data=scale,
+                     dtype="uint8")
+
+    attr = {
+        "block_size": Attr(block_size, "int64"),
+        "scale_dtype": Attr(scale_dtype, "string"),
+        "global_x_scale": Attr(global_x_scale, "float32"),
+        "ktile": Attr(ktile, "int64"),
+    }
+    output = Tensor(dtype=out_dtype, name=out_name)
+    inputs = [input, w_fp4, w_scale, None]
+    TpuLang.insert_op("top.DynBqMm2Fp4", inputs=inputs, outputs=[output], params=attr)
+    return output
+
+
 @auto_name()
 @annotation_check
 @assert_with_out_name

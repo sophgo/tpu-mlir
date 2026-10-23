@@ -135,6 +135,24 @@ typedef struct {
 
 typedef struct {
   int64_t batch;
+  int64_t M;
+  int64_t K;
+  int64_t N;
+  bool with_bias;
+  int64_t block_size;
+  // The weight block scale is uint8 e8m0 (value = 2^(byte-127)) instead of
+  // fp8e4m3; the instruction requires the activation scale to match, so this
+  // also selects the kernel variant.
+  bool e8m0_scale;
+  float global_x_scale;
+  int64_t ktile;
+  std::vector<int64_t> L_shape;
+  std::vector<int64_t> R_shape;
+  std::vector<int64_t> scale_shape;
+} dyn_bq_mm2_fp4_attr_t;
+
+typedef struct {
+  int64_t batch;
   int64_t len;
   int64_t hidden_size;
   int64_t intermediate_size;

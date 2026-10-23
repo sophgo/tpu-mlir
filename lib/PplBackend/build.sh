@@ -149,6 +149,20 @@ fi
 PPL_BUILD_PATH=${PPL_BUILD_PATH:-"$PROJECT_ROOT/build/ppl"}
 echo "rebuilding ppl in $PPL_BUILD_PATH"
 mkdir -p "$PPL_BUILD_PATH"
+
+# The static build embeds every .pl in libppl_host.so and hands that text to
+# 'sh -c' at run time (ppl_jit.cpp:269, via std::quoted). std::quoted escapes
+# quotes and backslashes but not the two characters a shell still expands
+# inside double quotes, so a backtick or a dollar sign anywhere in a .pl -
+# comments included - turns the JIT command into a shell syntax error. It then
+# reports a constant retry code and surfaces as a bogus "local address
+# assignment" failure with no mention of this file, so reject it here instead.
+bad_pl=$(grep -ln '[`$]' "$DIR"/src/*.pl || true)
+if [ -n "$bad_pl" ]; then
+  echo -e "\033[1;31mERROR: a .pl must not contain a backtick or a dollar sign (it breaks the static JIT shell command):\033[0m"
+  echo "$bad_pl"
+  exit 1
+fi
 # wipe ppl compile cache ONCE for the whole rebuild (not per-chip)
 clean_cache
 # --- Parallel build ---
@@ -204,6 +218,13 @@ for i in "${!pids[@]}"; do
   fi
 done
 if [ "$failed" -ne 0 ]; then
+  # Some targets install before others fail, so the install tree is now a mix of
+  # toolchains. Drop both gates: otherwise the .version/.md5 left behind by the
+  # last *successful* run can still match, and the next build short-circuits at
+  # the top and keeps the mixed artifacts. Note the static (--desc) target does
+  # not typecheck kernel bodies, so it can succeed against a toolchain whose
+  # device build fails - the mismatch then only shows up in the runtime JIT.
+  rm -f "$MD5FILE" "$VER_FILE"
   exit 1
 fi
 

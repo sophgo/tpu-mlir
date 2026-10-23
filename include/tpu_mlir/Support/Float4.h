@@ -22,6 +22,32 @@ uint8_t f32_to_f4e2m1(float src);
 float f4e2m1_to_f32(uint8_t src);
 
 /*
+  f32 to f4e2m1 with round-half-to-even, which is what the bm1684x2 cast does
+  and therefore what dyn_bq_mm2_fp4 produces on device. f32_to_f4e2m1() keeps
+  the smaller magnitude on an exact midpoint, so the two disagree for every
+  value that lands exactly between two codes; a host model that has to match
+  the device bit for bit must use this one. f32_to_f4e2m1() is left alone
+  because the existing A16MatMul host and CUDA models are written against it.
+*/
+uint8_t f32_to_f4e2m1_rne(float src);
+float F4E2M1_RNE(float src, float step);
+
+/*
+  e8m0 block scale, the OCP MXFP4 scale format: the byte holds a biased base-2
+  exponent and the value is 2^(byte-127). 0xFF is NaN and is never produced,
+  so the exponent is clamped to [-127, 126].
+
+  e8m0_ceil_log2() is ceil(log2(s)) taken from the fp32 bit pattern - floor
+  from the exponent field, plus one when any mantissa bit is set - which is
+  both exact and branch free. Ceil rather than round so s/2^e stays in
+  (0.5, 1] and a value divided by the stored scale can never exceed fp4_max,
+  i.e. the codes cannot saturate; the price is up to one bit of unused range.
+*/
+int e8m0_ceil_log2(float s);
+uint8_t e8m0_exponent_to_byte(int exponent);
+float e8m0_byte_to_f32(uint8_t byte);
+
+/*
   convert f32 to f8e4m3 and back to f32
 */
 float F4E2M1(float src, float step);

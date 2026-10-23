@@ -3,7 +3,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 # it will be used in build.sh to remind people source envsetup.sh
 # please keep it the same in both files
-export ENVSETUP_LAST_UPDATED="2026-07-17"
+export ENVSETUP_LAST_UPDATED="2026-11-19"
 
 export PROJECT_ROOT=$DIR
 export BUILD_PATH=${BUILD_PATH:-$PROJECT_ROOT/build}
@@ -34,6 +34,24 @@ export PATH=$PROJECT_ROOT/python/tools/train/test:$PATH
 # ppl compiler path
 if [ -d "$PROJECT_ROOT/../ppl_compile" ]; then
   export PPL_PROJECT_ROOT=$PROJECT_ROOT/../ppl_compile
+  # Keep an external (sibling) ppl_compile in sync with the version pinned by
+  # PPL_URL in download_toolchains.sh: clean the old copy and re-download on a
+  # mismatch. Only update when a version file exists; a copy without one is
+  # managed outside this repo, and updating it could loop forever if the
+  # package itself ships no (or a different) version file.
+  ppl_expected=$("$PROJECT_ROOT/download_toolchains.sh" --print-ppl-version 2>/dev/null || true)
+  if [ -f "$PPL_PROJECT_ROOT/version" ]; then
+    ppl_current=$(cat "$PPL_PROJECT_ROOT/version")
+    if [ -n "$ppl_expected" ] && [ "$ppl_current" != "$ppl_expected" ]; then
+      echo "PPL compiler ${ppl_current} != ${ppl_expected}, updating ${PPL_PROJECT_ROOT}..."
+      "$PROJECT_ROOT/download_toolchains.sh" ppl --dir "$PROJECT_ROOT/.." || {
+        echo "ERROR: PPL compiler update failed" >&2
+        return 1 2>/dev/null || exit 1
+      }
+    fi
+  else
+    echo "WARNING: $PPL_PROJECT_ROOT/version not found, skipping PPL version check" >&2
+  fi
 else
   export PPL_PROJECT_ROOT=$PROJECT_ROOT/cross_toolchains/ppl_compile
   $PROJECT_ROOT/download_toolchains.sh ppl || {

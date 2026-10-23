@@ -250,6 +250,9 @@ class TPULANG_IR_TESTER(object):
             # "Deconv3d": (self.test_Deconv3d,            N, N), # not support
             # "Dequantint": (self.test_dequantint,        Y, Y),
             "Div": (self.test_Div, Y, Y, Y),
+            # BQ_MM2_NT_FP4 only exists on bm1684x2, so cv84x6 is the only
+            # column that can be Y here.
+            "DynBqMm2Fp4": (self.test_DynBqMm2Fp4, N, N, Y),
             "Elu": (self.test_Elu, Y, Y, Y),
             "Eq": (self.test_Eq, Y, Y, Y),
             "Eqs": (self.test_Eqs, Y, Y, Y),
@@ -2116,6 +2119,45 @@ class TPULANG_IR_TESTER(object):
 
         # _test_Fp8Matmul('float32', block_size=128, read_file=True)
         _test_Fp8Matmul('float32', block_size=128, read_file=False)
+
+    def test_DynBqMm2Fp4(self, case_name):
+        """W4A4 block-quantized fp4 matmul, cv84x6 (bm1684x2) only.
+
+        tpul.dyn_bq_mm2_fp4 packs the fp32 weight into fp4 and derives the block
+        scales itself, so the case only has to describe the shape plus the two
+        scale knobs. The activation is quantized on device.
+        """
+
+        def gen_params(seq_length, w_n, w_k):
+            hidden_states = rand_data((1, seq_length, w_k), "float32", -1, 1)
+            weight = np.random.uniform(low=-1.0, high=1.0, size=(w_n, w_k)).astype(np.float32)
+            hidden_states = tpul.Tensor(dtype="float32",
+                                        shape=list(hidden_states.shape),
+                                        data=hidden_states)
+            weight = tpul.Tensor(dtype="float32",
+                                 shape=list(weight.shape),
+                                 data=weight,
+                                 ttype="coeff")
+            return hidden_states, weight
+
+        @tpulang(self.chip)
+        def _test_DynBqMm2Fp4(dtype, block_size, scale_dtype):
+            hidden_states, weight = gen_params(64, 256, 512)
+            output = tpul.dyn_bq_mm2_fp4(hidden_states,
+                                         weight,
+                                         block_size=block_size,
+                                         scale_dtype=scale_dtype,
+                                         out_dtype=dtype,
+                                         out_name="output")
+            # f32 is not in the mode list: the kernel reads a bf16 or fp16
+            # activation, so there is no f32 lowering to run.
+            self.compile_and_check(self.unique_name(case_name), [hidden_states], [output],
+                                   modes=["f16"])
+
+        # e8m0 scales are exact powers of two, so this is the reproducible path;
+        # e4m3 additionally takes the on-device divide with tiu.tunable_div, an
+        # iterative reciprocal, which can round an exact fp4 midpoint either way.
+        _test_DynBqMm2Fp4('float16', block_size=32, scale_dtype='e8m0')
 
     #######################################################################
     # Convolution

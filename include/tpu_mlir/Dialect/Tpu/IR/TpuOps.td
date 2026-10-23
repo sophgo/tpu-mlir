@@ -612,6 +612,60 @@ def Tpu_Fp8MatMulOp : Tpu_Op<"Fp8MatMul",
   let results = (outs AnyRankedTensor:$output);
 }
 
+def Tpu_DynBqMm2Fp4Op : Tpu_Op<"DynBqMm2Fp4",
+    [DeclareOpInterfaceMethods<IndexingMapsInterface>]> {
+  let summary = "W4A4 block-quantized fp4 matmul operator";
+
+  let description = [{
+    1.Op Introduction
+    Block-quantized matmul that quantizes the activation to fp4 (e2m1) on
+    device, per K block, and consumes a pre-quantized fp4 weight. Backed by the
+    PPL kernel dyn_bq_mm2_fp4, which uses the BQ_MM2_NT_FP4 instruction, so it
+    is bm1684x2 (cv84x6) only.
+
+    2.Math formula
+    ```math
+            out = (dynquant_fp4(x) . dequant_fp4(weight, weight_scale))
+                  * global_x_scale
+    ```
+    The activation block scale is computed on device and never leaves it; the
+    instruction applies both block scales and the requant operand internally.
+
+    3.activation and weight
+    input(act.): bf16 or fp16, [..., M, K]; the output dtype always matches it.;
+    weight(w.): fp4 e2m1 packed two codes per byte (low nibble = even k),
+                uint8 [N, K/2].;
+    weight_scale(w.): the block scale as raw bytes, uint8 [N, K/block_size],
+                read according to scale_dtype. The instruction requires the
+                activation scale to have the same dtype, so this also selects
+                the kernel variant.;
+    bias(w.): must be none, the kernel has no bias epilogue.;
+
+    4 attributes
+    block_size: the fp4 quantization block, 16/32/64/128, must divide K.;
+    scale_dtype: "e4m3" (fp8e4m3 bytes) or "e8m0" (unsigned exponent bytes,
+                value 2^(byte-127)).;
+    global_x_scale: activation global scale; positions the block scales and is
+                cancelled again by the requant operand, so it does not change
+                the result, only the fp4 range usage.;
+    ktile: K tile for the on-device quantization chunk; 0 picks the largest one
+                that still fits LMEM.;
+  }];
+
+  let arguments = (ins
+    AnyRankedTensor:$input,
+    AnyRankedTensor:$weight,
+    AnyRankedTensor:$weight_scale,
+    AnyTensorOrNone:$bias, // note: bias has to be the last operand
+    DefaultValuedAttr<I64Attr, "32">:$block_size,
+    DefaultValuedAttr<StrAttr, "\"e4m3\"">:$scale_dtype,
+    DefaultValuedAttr<F32Attr, "1.0">:$global_x_scale,
+    DefaultValuedAttr<I64Attr, "0">:$ktile
+  );
+
+  let results = (outs AnyRankedTensor:$output);
+}
+
 def Tpu_A16GatherOp : Tpu_Op<"A16Gather", [
   DeclareOpInterfaceMethods<TypeInterface>,
   DeclareOpInterfaceMethods<IndexingMapsInterface>]> {

@@ -2494,6 +2494,16 @@ typedef struct w8a8_block_matmul_spec {
   int block_size_n;
 } w8a8_block_matmul_spec_t;
 
+typedef struct dyn_bq_mm2_fp4_spec {
+  int block;            // fp4 quantization block: 16, 32, 64 or 128
+  int ktile;            // K tile; <= 0 picks the largest one that fits LMEM
+  int scale_dtype;      // DTYPE_F8E4M3, or DTYPE_UINT8 for an e8m0 scale
+  float global_x_scale; // activation global scale, also the requant operand
+  int bias_dtype;       // 0 = no bias; 1 = bias in the activation dtype (T),
+                  // added to the T output; 2 = fp32 bias, added to an fp32
+                  // accumulator. Selects the kernel variant (see the host).
+} dyn_bq_mm2_fp4_spec_t;
+
 typedef struct concat_slice_spec {
   int axis;
 } concat_slice_spec_t;

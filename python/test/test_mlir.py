@@ -140,6 +140,9 @@ class MLIR_IR_TESTER(object):
             "fattention_decode": (self.test_fattention_decode, Y, Y, Y),
             "fattn_o_proj": (self.test_fattn_o_proj, Y, Y, Y),
             "fp8matmul": (self.test_fp8matmul, Y, Y, Y),
+            "dyn_bq_mm2_fp4": (self.test_dyn_bq_mm2_fp4, N, N, Y),
+            "dyn_bq_mm2_fp4_e8m0": (self.test_dyn_bq_mm2_fp4_e8m0, N, N, Y),
+            "dyn_bq_mm2_fp4_e4m3": (self.test_dyn_bq_mm2_fp4_e4m3, N, N, Y),
             "slice": (self.test_slice, Y, Y, Y),
             "a16matmul": (self.test_a16matmul, Y, Y, Y),
             "a16matmul_bias": (self.test_a16matmul_bias, Y, Y, Y),
@@ -1444,6 +1447,131 @@ class MLIR_IR_TESTER(object):
         saved_modes = self.quant_modes
         self.quant_modes = [m for m in saved_modes if m in ("f16", "bf16")]
         self._deploy_test_case(case_name, tolerance=(0.99, 0.90))
+        self.quant_modes = saved_modes
+
+    @staticmethod
+    def _dyn_bq_mm2_fp4_weights(w_n: int, w_k: int, block_size: int, scale_dtype: str) -> dict:
+        # Imported here so a TpuLang import failure does not take the whole
+        # module down; the packer is the same one tpul.dyn_bq_mm2_fp4 uses.
+        from transform.TpuLang import fp4_block_quantize
+        weight = rand_data([w_n, w_k], "float32", -1, 1)
+        packed, scale = fp4_block_quantize(weight, block_size, scale_dtype)
+        return {"fp4_weight": packed, "fp4_scale": scale}
+
+    def test_dyn_bq_mm2_fp4(self, case_name):
+        """W4A4 block-quantized fp4 matmul (dyn_bq_mm2_fp4), cv84x6 only.
+
+        Shape, block size and scale dtype are env-tunable so the whole feature
+        matrix can be swept without editing the case:
+          DQFP4_TEST_M/K/N, DQFP4_TEST_BLOCK (16|32|64|128),
+          DQFP4_TEST_SCALE (e8m0|e4m3), DQFP4_TEST_GXS.
+        """
+        self._run_dyn_bq_mm2_fp4(case_name, None)
+
+    def test_dyn_bq_mm2_fp4_e8m0(self, case_name):
+        """W4A4 fp4 matmul with e8m0 (power-of-two) block scales, cv84x6 only.
+
+        Same kernel and shape knobs as dyn_bq_mm2_fp4, but the scale dtype is
+        pinned to e8m0 so the regression covers the exponent-scan scale path
+        without env vars. e8m0 scales are exact powers of two, so this is the
+        reproducible variant: no on-device iterative divide is involved (the
+        e4m3 kernel's tiu.tunable_div can round exact fp4 midpoints either
+        way), which is also why the tolerance comment below mentions e4m3 only.
+        """
+        self._run_dyn_bq_mm2_fp4(case_name, "e8m0")
+
+    def test_dyn_bq_mm2_fp4_e4m3(self, case_name):
+        """W4A4 fp4 matmul with fp8e4m3 block scales, cv84x6 only.
+
+        Same kernel and shape knobs as dyn_bq_mm2_fp4, but the scale dtype is
+        pinned to e4m3 so the regression covers the fp8-cast + tunable-divide
+        scale path without env vars.
+        """
+        self._run_dyn_bq_mm2_fp4(case_name, "e4m3")
+
+    def _run_dyn_bq_mm2_fp4(self, case_name, scale_default):
+        M = int(os.getenv("DQFP4_TEST_M", "32"))
+        K = int(os.getenv("DQFP4_TEST_K", "256"))
+        N = int(os.getenv("DQFP4_TEST_N", "128"))
+        block_size = int(os.getenv("DQFP4_TEST_BLOCK", "32"))
+        scale_dtype = scale_default or os.getenv("DQFP4_TEST_SCALE", "e8m0")
+        gxs = float(os.getenv("DQFP4_TEST_GXS", "1.0"))
+
+        input_shapes = [[1, M, K]]
+        output_shapes = [[1, M, N]]
+        block_mlir, input_ops, _, ip = self._create_mlir_importer(case_name, input_shapes, [],
+                                                                  output_shapes)
+        # Both operands are raw bytes: fp4 packed two codes per byte with the
+        # low nibble first, and one scale byte per block.
+        w_op = block_mlir.create_weight_op("fp4_weight", [N, K // 2], "UINT8")
+        s_op = block_mlir.create_weight_op("fp4_scale", [N, K // block_size], "UINT8")
+        # Optional per-output-channel [N] bias (DQFP4_TEST_BIAS=fp32|bf16|f16):
+        # exercises the kernel's fused bias epilogue. A bf16/f16 bias (== the io
+        # dtype) selects the native T-bias variant (added to the T output, no fp32
+        # accumulator); an fp32 bias selects the fp32-accumulator variant.
+        bias_mode = os.getenv("DQFP4_TEST_BIAS", "none").lower()
+        bias_op = block_mlir.none_op
+        bias_np = None
+        bias_dt = {
+            "fp32": "F32",
+            "f32": "F32",
+            "bf16": "BF16",
+            "f16": "F16",
+            "fp16": "F16"
+        }.get(bias_mode)
+        if bias_dt is not None:
+            bias_op = block_mlir.create_weight_op("bias", [1, N], bias_dt)
+            # The weight npz must match the op dtype's byte width (TensorFile does
+            # a raw size check). F16/BF16 weights are stored as their raw 16 bits
+            # in a uint16: check_type maps both to uint16_t, read_as_float reads
+            # them back via read<uint16_t> + f16_to_f32 / bf16_to_f32, and cnpy's
+            # npz writer cannot round-trip a numpy float16 (npz_save_all asserts
+            # word_size == sizeof(float) for type 'f', aborting the --deinit weight
+            # re-save). So: F32 -> float32; F16 -> the IEEE half bits viewed as
+            # uint16 (what f16_to_f32 expects); BF16 -> fp32's high 16 bits as
+            # uint16 (>>16 is fp32_to_bf16's truncation, what bf16_to_fp32 wants).
+            b = rand_data([1, N], "float32", -1, 1)
+            if bias_dt == "F32":
+                bias_np = b
+            elif bias_dt == "F16":
+                bias_np = b.astype(np.float16).view(np.uint16)
+            else:  # BF16
+                bias_np = (b.view(np.uint32) >> 16).astype(np.uint16)
+        out = top.DynBqMm2Fp4Op(self._T(block_mlir, output_shapes[0]),
+                                input_ops[0],
+                                w_op,
+                                s_op,
+                                bias_op,
+                                block_size=block_size,
+                                scale_dtype=scale_dtype,
+                                global_x_scale=gxs,
+                                ktile=0,
+                                loc=self._L(block_mlir, "dyn_bq_mm2_fp4"),
+                                ip=ip).output
+        block_mlir.create_return_op([out])
+
+        weights = self._dyn_bq_mm2_fp4_weights(N, K, block_size, scale_dtype)
+        if bias_np is not None:
+            weights["bias"] = bias_np
+        inputs = {"in0": rand_data(input_shapes[0], "float32", -1, 1)}
+
+        with open(f"{case_name}.mlir", "w") as f:
+            f.write(block_mlir.print_module())
+        np.savez(f"{case_name}_top_f32_all_origin_weight.npz", **weights)
+        if not self.no_check:
+            np.savez(f"{case_name}_input.npz", **inputs)
+
+        saved_modes = self.quant_modes
+        self.quant_modes = [m for m in saved_modes if m in ("f16", "bf16")]
+        # The Top reference quantizes an f32 activation while the Tpu level and
+        # the device quantize a bf16/f16 one. Because fp4 carries a 2-bit
+        # mantissa, that rounding flips the code of every activation sitting
+        # near a midpoint, which dominates the gap - measured cos 0.9998 /
+        # euclid 0.982 at M=32 K=256 N=128. e4m3 adds the on-device
+        # tiu.tunable_div, an iterative reciprocal, so exact midpoints can go
+        # either way there too. Same pair the fp8 matmul case uses.
+        tolerance = (0.99, 0.95)
+        self._deploy_test_case(case_name, tolerance=tolerance)
         self.quant_modes = saved_modes
 
     def test_a16matmul(self, case_name):

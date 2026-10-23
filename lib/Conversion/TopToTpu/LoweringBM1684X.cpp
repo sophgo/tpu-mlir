@@ -164,6 +164,7 @@ void populateTopToTpuConversionPatterns(RewritePatternSet *patterns) {
       MatMulLowering,
       A16MatMulLowering,
       Fp8MatMulLowering,
+      DynBqMm2Fp4Lowering,
       A16GatherLowering,
       MaxLowering,
       MaxConstLowering,

@@ -1,7 +1,10 @@
+#include "tpu_mlir/Support/Float4.h"
 #include "limits.h"
 #include "tpu_mlir/Support/Float16.h"
 #include "tpu_mlir/Support/Float8.h"
 #include "tpu_mlir/Support/MathUtils.h"
+#include <cmath>
+#include <cstring>
 
 namespace tpu_mlir {
 
@@ -23,6 +26,63 @@ uint8_t f32_to_f4e2m1(float src) {
 }
 
 float f4e2m1_to_f32(uint8_t src) { return FP4_MAPPING[src]; }
+
+uint8_t f32_to_f4e2m1_rne(float src) {
+  // Only the eight magnitudes matter; the sign is carried by code bit 3, and
+  // FP4_MAPPING[8 + i] == -FP4_MAPPING[i].
+  const bool negative = std::signbit(src);
+  const float mag = std::abs(src);
+  uint8_t best = 0;
+  float best_diff = std::abs(mag - FP4_MAPPING[0]);
+  for (uint8_t i = 1; i < 8; i++) {
+    const float diff = std::abs(mag - FP4_MAPPING[i]);
+    // Walking the codes in ascending order, `best` is always the lower of the
+    // two candidates on an exact midpoint. Round-half-to-even for e2m1 means
+    // "keep the code whose mantissa bit is 0", and the codes alternate
+    // mantissa 0/1 with magnitude, so that is the even index.
+    if (diff < best_diff || (diff == best_diff && (i % 2) == 0)) {
+      best_diff = diff;
+      best = i;
+    }
+  }
+  return negative ? (uint8_t)(best + 8) : best;
+}
+
+float F4E2M1_RNE(float src, float step) {
+  return f4e2m1_to_f32(f32_to_f4e2m1_rne(src / step));
+}
+
+int e8m0_ceil_log2(float s) {
+  if (!(s > 0.0f)) {
+    return -127;
+  }
+  uint32_t bits;
+  std::memcpy(&bits, &s, sizeof(bits));
+  int exponent = (int)((bits >> 23) & 0xFF) - 127;
+  if (bits & 0x7FFFFFu) {
+    exponent += 1; // a non-zero mantissa makes floor(log2) too small
+  }
+  if (exponent < -127) {
+    exponent = -127;
+  }
+  if (exponent > 126) {
+    exponent = 126; // 0xFF is e8m0's NaN
+  }
+  return exponent;
+}
+
+uint8_t e8m0_exponent_to_byte(int exponent) {
+  return (uint8_t)(exponent + 127);
+}
+
+float e8m0_byte_to_f32(uint8_t byte) {
+  // 2^(byte-127) built from the fp32 exponent field, so it is exact.
+  const int exponent = (int)byte - 127;
+  uint32_t bits = (uint32_t)(exponent + 127) << 23;
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
 
 float get_f4e2m1_max() { return float(6.0); }
 

@@ -22,7 +22,7 @@ using namespace ppl;
 //    cross-attention with v_dim != qk_dim (e.g. anyup qk=32, v=64) is supported.
 //  - block_bitmap [num_q_blocks, num_kv_blocks] (fp32 0/1): before processing a
 //    (_m,_k) tile the scalar core reads the tile's bitmap cell via
-//    get_gmem_addr + get_value (PPL scalar-read API, p270) and `continue`s if
+//    get_gmem_addr + get_value (PPL scalar-read API, p270) and 'continue's if
 //    0, skipping the fully-masked block's QK/softmax/AV compute (online-
 //    softmax exact: a skipped block contributes exp(-inf)=0 to li/acc and does
 //    not change mi). Bitmap granularity = flex_block (default 128);

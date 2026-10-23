@@ -463,6 +463,54 @@ def Top_Fp8MatMulOp : Top_Op<"Fp8MatMul"> {
   }];
 }
 
+def Top_DynBqMm2Fp4Op : Top_Op<"DynBqMm2Fp4"> {
+  let summary = "W4A4 block-quantized fp4 matmul operator";
+
+  let description = [{
+    Block-quantized matmul whose activation is quantized to fp4 (e2m1) on
+    device, per K block, and whose weight arrives pre-quantized:
+
+    ```math
+      amax[m,g] = max_k |x[m, g*block + k]|
+      s[m,g]    = max(amax[m,g], eps) / (fp4_max * global_x_scale)
+      xs[m,g]   = fp8e4m3(s[m,g])   or   2^ceil(log2(s[m,g])) for an e8m0 scale
+      xq[m,k]   = fp4(x[m,k] / (xs[m,g] * global_x_scale))
+      out[m,n]  = sum_g (sum_{k in g} xq[m,k] * wq[n,k]) * xs[m,g] * ws[n,g]
+                  * global_x_scale
+    ```
+
+    global_x_scale positions the block scales inside the scale dtype's dynamic
+    range and is cancelled again by the instruction's requant operand, so the
+    result is a plain matmul of x against the dequantized weight.
+
+    input:        bf16 or fp16, [..., M, K]; the output has the same dtype.
+    weight:       fp4 e2m1 packed two codes per byte (low nibble = even k),
+                  uint8 [N, K/2].
+    weight_scale: the weight block scale as raw bytes, uint8 [N, K/block_size].
+                  scale_dtype says how to read them: "e4m3" is fp8e4m3, "e8m0"
+                  is an unsigned exponent where the value is 2^(byte-127). The
+                  instruction requires the activation scale to have the same
+                  dtype, so this also selects the kernel variant.
+    bias:         must be none; the kernel has no bias epilogue.
+  }];
+
+  let arguments = (ins
+    AnyTensor:$input,
+    AnyTensor:$weight,
+    AnyTensor:$weight_scale,
+    AnyTensorOrNone:$bias,
+    DefaultValuedAttr<I64Attr, "32">:$block_size,
+    DefaultValuedAttr<StrAttr, "\"e4m3\"">:$scale_dtype,
+    DefaultValuedAttr<F32Attr, "1.0">:$global_x_scale,
+    DefaultValuedAttr<I64Attr, "0">:$ktile
+  );
+
+  let results = (outs AnyTensor:$output);
+  let extraClassDeclaration = [{
+    dyn_bq_mm2_fp4_attr_t parseParam();
+  }];
+}
+
 def Top_A16GatherOp : Top_Op<"A16Gather"> {
   let summary = "Quantized gather operator for embedding lookup";
   let description = [{
