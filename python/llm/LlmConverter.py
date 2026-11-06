@@ -82,6 +82,7 @@ class LlmConverter(BaseConverter):
         self.num_core = args.num_core if args.num_core > 0 else self.tpu_info.max_core_num
         self.loader = loader
         self.quant_mode = None
+        self.nvfp4 = False
         self.quant_bits = 0
         self.vit_f16_out_bf16 = False  # force vit f16, output bf16
         self.activation_scheme = None
@@ -185,6 +186,9 @@ class LlmConverter(BaseConverter):
         if self.model.is_exist(key + ".qweight"):
             return True
         if self.model.is_exist(key + ".weight_packed"):
+            return True
+        # modelopt nvfp4 stores the packed weight under ".weight"
+        if self.model.is_exist(key + ".weight_scale_2"):
             return True
         if key + ".qweight" in self.weight_keys:
             return True
@@ -1377,27 +1381,63 @@ class LlmConverter(BaseConverter):
                                   loc=self.get_loc(proj, mlir_gen),
                                   ip=mlir_gen.insert_point).output
         elif self.is_key_quantized(proj):
-            quant_info = self.model.quantized_tensors.get(proj, {}) \
-                if hasattr(self.model, 'quantized_tensors') else {}
-            weight_bits = quant_info.get('converted_bits', self.quant_bits)
-            qweight_shape = [weight_shape[1], weight_shape[0] // (8 // weight_bits)]
-            scale_shape = [weight_shape[1], weight_shape[0] //
-                           self.q_group_size] if self.q_group_size > 0 else [weight_shape[1], 1]
-            right_transpose = True
-            qweight_op = mlir_gen.create_weight_op(proj + ".qweight", qweight_shape, 'UINT8')
-            scale_op = mlir_gen.create_weight_op(proj + ".scales", scale_shape)
-            zp_op = mlir_gen.create_weight_op(proj + ".qzeros", scale_shape, 'UINT8')
-            new_op = top.A16MatMulOp(mlir_gen.get_tensor_type(out_shape),
-                                     input_op,
-                                     qweight_op,
-                                     scale_op,
-                                     zp_op,
-                                     bias_op,
-                                     right_transpose=right_transpose,
-                                     q_group_size=self.q_group_size,
-                                     weight_bits=weight_bits,
-                                     loc=self.get_loc(proj, mlir_gen),
-                                     ip=mlir_gen.insert_point).output
+            if self.nvfp4:
+                # Pre-quantized NVFP4 (W4A4) linear: weight stays packed fp4
+                # (u8 [N, K/2], two E2M1 codes per byte, low nibble first),
+                # scale operand is the materialized dequant factor
+                # (f32 [N, K/16] = e4m3_val / global_scale), zp is an
+                # all-zero placeholder (nvfp4 is symmetric).
+                packed_shape = [weight_shape[1], weight_shape[0] // 2]
+                scale_shape = [weight_shape[1], weight_shape[0] // self.q_group_size
+                               ] if self.q_group_size > 0 else [weight_shape[1], 1]
+                qweight_op = mlir_gen.create_weight_op(proj + ".weight_packed", packed_shape,
+                                                       'UINT8')
+                scale_op = mlir_gen.create_weight_op(proj + ".weight_scale", scale_shape)
+                zp_op = mlir_gen.create_weight_op(proj + ".qzeros", scale_shape, 'UINT8')
+                new_op = top.A16MatMulOp(mlir_gen.get_tensor_type(out_shape),
+                                         input_op,
+                                         qweight_op,
+                                         scale_op,
+                                         zp_op,
+                                         bias_op,
+                                         right_transpose=True,
+                                         q_group_size=self.q_group_size,
+                                         weight_bits=4,
+                                         dq_type=StringAttr.get('NVF4'),
+                                         loc=self.get_loc(proj, mlir_gen),
+                                         ip=mlir_gen.insert_point)
+                # per-tensor global scales (gs = 2688 / amax units), consumed
+                # by the runtime paths / future pl backend
+                act_gs = getattr(self.loader, "nvfp4_act_scales", {}).get(proj)
+                w_gs = getattr(self.loader, "nvfp4_weight_scales", {}).get(proj)
+                if act_gs is not None:
+                    new_op.operation.attributes['nvf4_global_scale_left'] = FloatAttr.get_f32(
+                        act_gs)
+                if w_gs is not None:
+                    new_op.operation.attributes['nvf4_global_scale_right'] = FloatAttr.get_f32(w_gs)
+                new_op = new_op.output
+            else:
+                quant_info = self.model.quantized_tensors.get(proj, {}) \
+                    if hasattr(self.model, 'quantized_tensors') else {}
+                weight_bits = quant_info.get('converted_bits', self.quant_bits)
+                qweight_shape = [weight_shape[1], weight_shape[0] // (8 // weight_bits)]
+                scale_shape = [weight_shape[1], weight_shape[0] // self.q_group_size
+                               ] if self.q_group_size > 0 else [weight_shape[1], 1]
+                right_transpose = True
+                qweight_op = mlir_gen.create_weight_op(proj + ".qweight", qweight_shape, 'UINT8')
+                scale_op = mlir_gen.create_weight_op(proj + ".scales", scale_shape)
+                zp_op = mlir_gen.create_weight_op(proj + ".qzeros", scale_shape, 'UINT8')
+                new_op = top.A16MatMulOp(mlir_gen.get_tensor_type(out_shape),
+                                         input_op,
+                                         qweight_op,
+                                         scale_op,
+                                         zp_op,
+                                         bias_op,
+                                         right_transpose=right_transpose,
+                                         q_group_size=self.q_group_size,
+                                         weight_bits=weight_bits,
+                                         loc=self.get_loc(proj, mlir_gen),
+                                         ip=mlir_gen.insert_point).output
         else:
             weight_op = mlir_gen.create_weight_op(proj + ".weight", weight_shape)
             new_op = top.MatMulOp(mlir_gen.get_tensor_type(out_shape),

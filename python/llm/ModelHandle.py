@@ -243,6 +243,8 @@ class SafetensorsModelHandle(ModelHandle):
         else:
             conv.quant_mode = conv.quantization_config["quant_method"]
             conv.platform = Platform.LLM_QUANTIZED
+            if self._init_nvfp4(conv):
+                return
             if conv.quant_mode not in ["gptq", "awq", "compressed-tensors", "auto-round", "fp8"]:
                 raise NotImplementedError(f"Not support quantization method: {conv.quant_mode}")
             if conv.quant_mode != "compressed-tensors" and conv.quant_mode != "fp8":
@@ -529,6 +531,134 @@ class SafetensorsModelHandle(ModelHandle):
             pack_int8_weights = unpacked_weights.astype("uint8")
         return unpacked_weights, pack_int8_weights, unpacked_zeros
 
+    def _is_nvfp4(self, conv) -> bool:
+        """Detect a pre-quantized NVFP4 checkpoint from quantization_config.
+
+        Three export flavors are recognized (all mathematically identical):
+        - compressed-tensors: format == "nvfp4-pack-quantized"
+        - auto-round:          packing_format == "auto_round:llm_compressor"
+        - modelopt:            quant_algo == "NVFP4"
+        """
+        q = conv.quantization_config
+        if conv.quant_mode == "modelopt":
+            return q.get("quant_algo") == "NVFP4"
+        if conv.quant_mode == "compressed-tensors":
+            return q.get("format") == "nvfp4-pack-quantized"
+        if conv.quant_mode == "auto-round":
+            return q.get("packing_format") == "auto_round:llm_compressor"
+        return False
+
+    def _init_nvfp4(self, conv) -> bool:
+        """Initialize a pre-quantized NVFP4 (W4A4) model.
+
+        Normalizes all export flavors to one internal representation:
+        weights stay packed fp4; per-tensor global scales are kept in
+        gs = 2688 / amax units (modelopt's scale_2 / input_scale store the
+        reciprocal and are inverted here).
+        """
+        if not self._is_nvfp4(conv):
+            return False
+        conv.nvfp4 = True
+        conv.quant_bits = 4
+        conv.q_group_size = 16
+        self.nvfp4_act_scales = {}
+        self.nvfp4_weight_scales = {}
+        self._nvfp4_sanity_checked = False
+        # activation global scales: compressed-tensors exports keep them in a
+        # sidecar json (hex-float strings); auto-round / modelopt embed them
+        # per-linear in the safetensors (read lazily in set_linear_weight).
+        act_json = os.path.join(self.model_path, "act_global_scales.json")
+        if os.path.exists(act_json):
+            import json
+            with open(act_json, "r") as f:
+                data = json.load(f)
+            self.nvfp4_act_scales = {k: float.fromhex(v) for k, v in data.items()}
+        dtype = conv.get_dtype()
+        real_quantize = conv.get_qtype(dtype, 4)
+        if conv.quantize != "auto" and conv.quantize != real_quantize:
+            logger.warning("%s is different from quantization config %s. Force to %s",
+                           conv.quantize, real_quantize, real_quantize)
+        conv.quantize = real_quantize
+        conv.half_precision_quantize = "bf16" if "bf16" in real_quantize else "f16"
+        return True
+
+    def _is_nvfp4_linear(self, path: str) -> bool:
+        if self.model.is_exist(path + ".weight_packed"):
+            return True
+        # modelopt flavor: packed weight is stored under ".weight"
+        if self.model.is_exist(path + ".weight_scale_2"):
+            return True
+        return False
+
+    def _nvfp4_sanity_check(self, path, packed, scale_e4m3, scale_f32):
+        """One-shot format sanity check on the first nvfp4 tensor.
+
+        Checks the format bound max|f4 * block_scale| <= 448 * 6 (+ margin)
+        and that the dequantized amax is in a sane range. The exact 2688
+        value only holds when the producer derived the global scale from the
+        tensor's own amax (modelopt may use a different reference amax for
+        some tensors, e.g. in_proj_a), so a lower value is not an error.
+        """
+        lut = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                       dtype=np.float32)
+        N, Kp = packed.shape
+        f4 = np.empty((N, Kp * 2), dtype=np.float32)
+        f4[:, 0::2] = lut[packed & 0xF]
+        f4[:, 1::2] = lut[packed >> 4]
+        m = float(np.abs(f4 * np.repeat(scale_e4m3, 16, axis=1)).max()) if Kp >= 16 else 0.0
+        amax = float(np.abs(f4 * np.repeat(scale_f32, 16, axis=1)).max()) if Kp >= 16 else 0.0
+        if m > 2700.0 or amax <= 0.0 or amax > 100.0:
+            logger.warning(
+                "nvfp4 sanity check failed for %s: max|f4*scale|=%.1f (bound 2688), "
+                "dequant amax=%.4g", path, m, amax)
+        else:
+            logger.info("nvfp4 sanity OK (%s): max|f4*scale|=%.1f, dequant amax=%.4g", path, m,
+                        amax)
+
+    def _set_nvfp4_weight(self, conv, path: str, weight_dict: dict):
+        """Read one NVFP4-quantized Linear and store normalized weights.
+
+        Normalized npz layout (identical for all export flavors):
+          <path>.weight_packed : u8 [N, K/2]   two E2M1 codes per byte (low nibble first)
+          <path>.weight_scale  : f32 [N, K/16] dequant factor = e4m3_val / global_scale
+          <path>.qzeros        : u8 [N, K/16] all-zero placeholder (nvfp4 is symmetric)
+        """
+        if self.model.is_exist(path + ".weight_packed"):
+            # compressed-tensors / auto-round flavor (divisor global scale)
+            packed = self.model.read(path + ".weight_packed")
+            gs = float(np.asarray(self.model.read(path + ".weight_global_scale")).reshape(-1)[0])
+            scale_e4m3 = np.asarray(self.model.read(path + ".weight_scale"), dtype=np.float32)
+            scale_f32 = scale_e4m3 / gs
+            if self.model.is_exist(path + ".input_global_scale"):
+                act_gs = float(
+                    np.asarray(self.model.read(path + ".input_global_scale")).reshape(-1)[0])
+            else:
+                act_gs = self.nvfp4_act_scales.get(path)
+        else:
+            # modelopt flavor: packed weight under ".weight", reciprocal
+            # global scale ".weight_scale_2" = amax / 2688
+            packed = self.model.read(path + ".weight")
+            scale_2 = float(np.asarray(self.model.read(path + ".weight_scale_2")).reshape(-1)[0])
+            scale_e4m3 = np.asarray(self.model.read(path + ".weight_scale"), dtype=np.float32)
+            scale_f32 = scale_e4m3 * scale_2
+            gs = 1.0 / scale_2
+            act_gs = None
+            if self.model.is_exist(path + ".input_scale"):
+                act_gs = 1.0 / float(
+                    np.asarray(self.model.read(path + ".input_scale")).reshape(-1)[0])
+        N, Kp = packed.shape
+        K = Kp * 2
+        weight_dict[path + ".weight_packed"] = np.ascontiguousarray(packed, dtype=np.uint8)
+        weight_dict[path + ".weight_scale"] = np.ascontiguousarray(scale_f32, dtype=np.float32)
+        weight_dict[path + ".qzeros"] = np.zeros((N, K // 16), dtype=np.uint8)
+        self.nvfp4_weight_scales[path] = gs
+        if act_gs is not None:
+            self.nvfp4_act_scales[path] = act_gs
+        if not self._nvfp4_sanity_checked:
+            self._nvfp4_sanity_checked = True
+            self._nvfp4_sanity_check(path, packed, scale_e4m3, scale_f32)
+        return K, N
+
     def set_linear_weight(self, conv, path: str, weight_dict: dict, do_lora: bool = False):
         is_quant = False
         K, N = 0, 0
@@ -536,7 +666,9 @@ class SafetensorsModelHandle(ModelHandle):
             if self.model.is_exist(path + ".qweight") or self.model.is_exist(path +
                                                                              ".weight_packed"):
                 is_quant = True
-        if not is_quant and conv.quant_mode != "fp8":
+        if conv.nvfp4 and self._is_nvfp4_linear(path):
+            K, N = self._set_nvfp4_weight(conv, path, weight_dict)
+        elif not is_quant and conv.quant_mode != "fp8":
             weight_path = path + ".weight"
             if self.model.is_exist(weight_path):
                 data = self.model.read(weight_path)

@@ -2498,7 +2498,15 @@ typedef struct dyn_bq_mm2_fp4_spec {
   int block;            // fp4 quantization block: 16, 32, 64 or 128
   int ktile;            // K tile; <= 0 picks the largest one that fits LMEM
   int scale_dtype;      // DTYPE_F8E4M3, or DTYPE_UINT8 for an e8m0 scale
-  float global_x_scale; // activation global scale, also the requant operand
+  float global_x_scale; // activation global scale; positions the block scale
+                        // inside the scale dtype's range and is divided out
+                        // again by the requant operand, so it does not change
+                        // the result.
+  float global_w_scale; // weight global scale (NVFP4's 1 / weight_scale_2). The
+                        // stored block scale is the raw e4m3/e8m0 byte, which
+                        // still carries this factor, so the requant operand
+                        // becomes global_x_scale / global_w_scale. 1.0 keeps
+                        // the plain single-level behaviour.
   int bias_dtype;       // 0 = no bias; 1 = bias in the activation dtype (T),
                   // added to the T output; 2 = fp32 bias, added to an fp32
                   // accumulator. Selects the kernel variant (see the host).

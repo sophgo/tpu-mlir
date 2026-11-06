@@ -33,6 +33,9 @@ static void lowering_common(PatternRewriter &rewriter, top::DynBqMm2Fp4Op op,
   if (!(op.getGlobalXScale().convertToFloat() > 0.0f)) {
     UNREACHABLE_OP("dyn_bq_mm2_fp4 global_x_scale must be > 0", op);
   }
+  if (!(op.getGlobalWScale().convertToFloat() > 0.0f)) {
+    UNREACHABLE_OP("dyn_bq_mm2_fp4 global_w_scale must be > 0", op);
+  }
 
   // The weight is packed fp4 in a uint8 [N, K/2] tensor and the block scale is
   // one raw byte per block, so K is recovered from either of them.
@@ -94,6 +97,8 @@ static void lowering_common(PatternRewriter &rewriter, top::DynBqMm2Fp4Op op,
   attrs.push_back(rewriter.getNamedAttr("scale_dtype", op.getScaleDtypeAttr()));
   attrs.push_back(
       rewriter.getNamedAttr("global_x_scale", op.getGlobalXScaleAttr()));
+  attrs.push_back(
+      rewriter.getNamedAttr("global_w_scale", op.getGlobalWScaleAttr()));
   attrs.push_back(rewriter.getNamedAttr("ktile", op.getKtileAttr()));
 
   rewriter.replaceOpWithNewOp<tpu::DynBqMm2Fp4Op>(op, out_type, operands,

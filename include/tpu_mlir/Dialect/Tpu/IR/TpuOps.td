@@ -626,7 +626,7 @@ def Tpu_DynBqMm2Fp4Op : Tpu_Op<"DynBqMm2Fp4",
     2.Math formula
     ```math
             out = (dynquant_fp4(x) . dequant_fp4(weight, weight_scale))
-                  * global_x_scale
+                  * global_x_scale / global_w_scale
     ```
     The activation block scale is computed on device and never leaves it; the
     instruction applies both block scales and the requant operand internally.
@@ -639,15 +639,21 @@ def Tpu_DynBqMm2Fp4Op : Tpu_Op<"DynBqMm2Fp4",
                 read according to scale_dtype. The instruction requires the
                 activation scale to have the same dtype, so this also selects
                 the kernel variant.;
-    bias(w.): must be none, the kernel has no bias epilogue.;
+    bias(w.): an optional per-output-channel [N] vector, in fp32 or in the
+                output dtype; none selects the no-bias kernel variant.;
 
     4 attributes
     block_size: the fp4 quantization block, 16/32/64/128, must divide K.;
     scale_dtype: "e4m3" (fp8e4m3 bytes) or "e8m0" (unsigned exponent bytes,
                 value 2^(byte-127)).;
     global_x_scale: activation global scale; positions the block scales and is
-                cancelled again by the requant operand, so it does not change
-                the result, only the fp4 range usage.;
+                cancelled again by the requant operand, so on its own it does
+                not change the result, only the fp4 range usage.;
+    global_w_scale: per-tensor weight global scale of a two-level (NVFP4 style)
+                weight, i.e. 1 / weight_scale_2. The stored block scale is the
+                raw quantization byte, so it still carries that factor and the
+                requant operand divides it back out; 1.0 for a single-level
+                weight.;
     ktile: K tile for the on-device quantization chunk; 0 picks the largest one
                 that still fits LMEM.;
   }];
@@ -660,6 +666,7 @@ def Tpu_DynBqMm2Fp4Op : Tpu_Op<"DynBqMm2Fp4",
     DefaultValuedAttr<I64Attr, "32">:$block_size,
     DefaultValuedAttr<StrAttr, "\"e4m3\"">:$scale_dtype,
     DefaultValuedAttr<F32Attr, "1.0">:$global_x_scale,
+    DefaultValuedAttr<F32Attr, "1.0">:$global_w_scale,
     DefaultValuedAttr<I64Attr, "0">:$ktile
   );
 

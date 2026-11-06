@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace tpu_mlir {
 
@@ -21,8 +22,8 @@ namespace tpu_mlir {
   the activation is reduced to an absmax, that becomes a block scale in the
   scale dtype, the activation is divided by the *stored* scale and cast to fp4
   with round-half-to-even, each block's dot product is scaled by both block
-  scales, and the requant operand (global_x_scale) is applied once after the
-  whole accumulation.
+  scales, and the requant operand (global_x_scale / global_w_scale) is applied
+  once after the whole accumulation.
 
   Block partial sums are exact in fp32 - e2m1 codes are multiples of 0.5 with
   |code| <= 6, so a block of at most 128 products is a multiple of 0.25 well
@@ -40,10 +41,24 @@ namespace tpu_mlir {
 void dyn_bq_mm2_fp4_ref(float *out, const float *x, const float *w,
                         const float *ws, int64_t M, int64_t K, int64_t N,
                         int64_t block, bool e8m0_scale, float global_x_scale,
-                        const float *bias, bool bias_native_t, bool out_f16);
+                        float global_w_scale, const float *bias,
+                        bool bias_native_t, bool out_f16);
 
 // The two block scale encodings, as raw bytes.
 float dyn_bq_mm2_fp4_scale_to_f32(float byte, bool e8m0_scale);
+
+// The inverse of dyn_bq_mm2_fp4_scale_to_f32 for a whole scale tensor.
+//
+// The W4A16 matmul carries the *materialized dequant factor* (f32, i.e. the
+// quantization scale already divided by the per-tensor weight global scale),
+// while the kernel wants the raw quantization byte. Multiplying the f32 value
+// by global_w_scale recovers that byte: for e4m3 the product is an exact fp8
+// value again (f32 has far more mantissa than e4m3, so the round trip cannot
+// move it across a rounding boundary), and for e8m0 it is already a power of
+// two, so the ceil-log2 scan reads the exponent back off unchanged.
+void dyn_bq_mm2_fp4_scale_to_bytes(const std::vector<float> &scale,
+                                   float global_w_scale, bool e8m0_scale,
+                                   std::vector<uint8_t> &bytes);
 
 // absmax of one block -> the stored activation scale, as a value. amax_floor
 // is the eps the kernel clamps the absmax to before dividing.

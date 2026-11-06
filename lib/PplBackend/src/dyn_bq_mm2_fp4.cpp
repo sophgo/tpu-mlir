@@ -16,13 +16,21 @@
 // Host side of dyn_bq_mm2_fp4.pl: W4A4 block-quantized matmul with in-kernel
 // dynamic quantization of the activation, bm1684x2 (cv84x6) only.
 //
-//   out[M,N] = (dynquant_fp4(x[M,K]) . w_fp4[N,K]) * global_x_scale
+//   out[M,N] = (dynquant_fp4(x[M,K]) . w_fp4[N,K]) * gxs / gws
 //
 // The activation is quantized on device per K block, so the caller supplies
 // only the pre-quantized weight and its block scales:
 //   x   [.., M, K]      bf16 or fp16; every leading dim is folded into M
 //   w   [N, K/2]        fp4 (e2m1), two codes per byte, low nibble first
 //   ws  [N, K/block]    fp8e4m3, or uint8 e8m0 (value = 2^(byte-127))
+//
+// global_x_scale (gxs) is the activation global scale: it positions the block
+// scale inside the scale dtype's range and is divided out again by the requant
+// operand, so on its own it does not change the result. global_w_scale (gws) is
+// the per-tensor weight global scale of a two-level (NVFP4 style) weight, i.e.
+// 1/weight_scale_2: such a weight stores the raw quantization byte, which still
+// carries that factor, so the requant operand becomes gxs/gws. gws == 1 keeps
+// the single-level behaviour.
 //
 // The instruction requires xs.dtype == ws.dtype, so the weight scale dtype
 // selects one of four kernel variants and the activation side follows it.
@@ -231,6 +239,7 @@ struct Query {
   int m_slice;
   int asz; // activation/output element size; the scale is always one byte
   float gxs;
+  float gws; // weight global scale; the requant operand is gxs / gws
 };
 
 struct Tiling {
@@ -245,14 +254,14 @@ struct Tiling {
 // variant is just its three generated functions plus the payload size.
 using launch_fn = int (*)(unsigned long long, unsigned long long,
                           unsigned long long, unsigned long long,
-                          unsigned long long, unsigned long long, float,
+                          unsigned long long, unsigned long long, float, float,
                           int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
                           int32_t, int32_t, int32_t, int32_t);
 using fill_fn = int (*)(unsigned long long, unsigned long long,
                         unsigned long long, unsigned long long,
-                        unsigned long long, unsigned long long, float, int32_t,
+                        unsigned long long, unsigned long long, float, float,
                         int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
-                        int32_t, int32_t, int32_t, void *);
+                        int32_t, int32_t, int32_t, int32_t, void *);
 
 // The LMEM oracle. This goes through <kernel>_check_mem_s(struct *) rather than
 // <kernel>_check_mem(...): the latter grew a trailing `int32_t *addrs`
@@ -276,6 +285,7 @@ using check_fn = int (*)(const Query &, const Tiling &);
     api.ptr_ws = q.ws;                                                         \
     api.ptr_bias = q.bias;                                                     \
     api.global_x_scale = q.gxs;                                                \
+    api.global_w_scale = q.gws;                                                \
     api.M = q.m;                                                               \
     api.K = q.k;                                                               \
     api.N = q.n;                                                               \
@@ -608,6 +618,7 @@ Query query_of(const tensor_spec_t *in_spec, const tensor_spec_t *out_spec,
               ? 2
               : 4;
   q.gxs = spec->global_x_scale;
+  q.gws = spec->global_w_scale;
   return q;
 }
 
@@ -1288,7 +1299,7 @@ int pick_tilings(const Variant &v, const Query &q, int pinned_ktile,
 }
 
 int launch(const Variant &v, const Query &q, const Tiling &t) {
-  return v.launch(q.out, 0, q.x, q.w, q.ws, q.bias, q.gxs, q.m, q.k, q.n,
+  return v.launch(q.out, 0, q.x, q.w, q.ws, q.bias, q.gxs, q.gws, q.m, q.k, q.n,
                   q.core_num, q.block, t.ktile, t.m_tile, t.n_tile, t.wt, 0);
 }
 
@@ -1318,14 +1329,15 @@ void trace(const char *stage, const Query &q, const Variant &v,
   }
   double bytes = 0.0, cmds = 0.0;
   const double cost = cost_us(q, t, default_calib(), &bytes, &cmds);
-  printf("[dyn_bq_mm2_fp4] %s variant=%s M=%d K=%d N=%d block=%d core_num=%d "
-         "gxs=%g | m_tile=%d n_tile=%d ktile=%d wt=%d passes=%d chunks=%d "
-         "spans=%d mm2=%d | %.2f MB/core %.0f cmds -> model %.1f us\n",
-         stage, v.name, q.m, q.k, q.n, q.block, q.core_num, q.gxs, t.m_tile,
-         t.n_tile, t.ktile, t.wt, div_up(q.m_slice, t.m_tile),
-         div_up(q.m_slice, t.m_tile) * (q.k / t.ktile), q.k / t.wt,
-         div_up(q.m_slice, t.m_tile) * div_up(q.n, t.n_tile) * (q.k / t.wt),
-         bytes / 1e6, cmds, cost);
+  printf(
+      "[dyn_bq_mm2_fp4] %s variant=%s M=%d K=%d N=%d block=%d core_num=%d "
+      "gxs=%g gws=%g | m_tile=%d n_tile=%d ktile=%d wt=%d passes=%d chunks=%d "
+      "spans=%d mm2=%d | %.2f MB/core %.0f cmds -> model %.1f us\n",
+      stage, v.name, q.m, q.k, q.n, q.block, q.core_num, q.gxs, q.gws, t.m_tile,
+      t.n_tile, t.ktile, t.wt, div_up(q.m_slice, t.m_tile),
+      div_up(q.m_slice, t.m_tile) * (q.k / t.ktile), q.k / t.wt,
+      div_up(q.m_slice, t.m_tile) * div_up(q.n, t.n_tile) * (q.k / t.wt),
+      bytes / 1e6, cmds, cost);
   fflush(stdout);
 }
 
@@ -1359,6 +1371,9 @@ Prepared prepare(void *param, void *input, void *output) {
   }
   if (!(spec->global_x_scale > 0.0f)) {
     fail("needs global_x_scale > 0", q, p.v);
+  }
+  if (!(spec->global_w_scale > 0.0f)) {
+    fail("needs global_w_scale > 0", q, p.v);
   }
   if (p.id < 0) {
     // Only bf16/fp16 activations - which also fix the output dtype - and
@@ -1426,10 +1441,10 @@ int64_t api_dyn_dyn_bq_mm2_fp4_global(void *param, void *input, void *output,
   ((int32_t *)buffer)[0] = p.id;
   // fill_*_struct re-runs the memoized oracle to obtain the local addresses and
   // then memcpy's the generated api struct; it returns the struct size.
-  const int wrote = p.v->fill_struct(p.q.out, 0, p.q.x, p.q.w, p.q.ws, p.q.bias,
-                                     p.q.gxs, p.q.m, p.q.k, p.q.n, p.q.core_num,
-                                     p.q.block, t.ktile, t.m_tile, t.n_tile,
-                                     t.wt, 0, (char *)buffer + kPayloadHeader);
+  const int wrote = p.v->fill_struct(
+      p.q.out, 0, p.q.x, p.q.w, p.q.ws, p.q.bias, p.q.gxs, p.q.gws, p.q.m,
+      p.q.k, p.q.n, p.q.core_num, p.q.block, t.ktile, t.m_tile, t.n_tile, t.wt,
+      0, (char *)buffer + kPayloadHeader);
   return (int64_t)(kPayloadHeader + (size_t)wrote);
 }
 

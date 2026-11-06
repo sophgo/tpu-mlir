@@ -51,7 +51,8 @@ LogicalResult tpu::DynBqMm2Fp4Op::inference(InferenceParameter &p) {
   dyn_bq_mm2_fp4_ref(
       p.outputs[0], p.inputs[0], p.inputs[1], p.inputs[2], M, K, N, block,
       getScaleDtype() == "e8m0", getGlobalXScale().convertToFloat(),
-      has_bias ? p.inputs[3] : nullptr, bias_native_t, out_dtype.isF16());
+      getGlobalWScale().convertToFloat(), has_bias ? p.inputs[3] : nullptr,
+      bias_native_t, out_dtype.isF16());
 
   // The output dtype always matches the activation, and the kernel rounds the
   // fp32 accumulator on the way out, so round here too.

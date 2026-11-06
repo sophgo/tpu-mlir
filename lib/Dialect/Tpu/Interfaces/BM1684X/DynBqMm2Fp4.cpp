@@ -33,6 +33,7 @@ dyn_bq_mm2_fp4_spec_t spec_of(tpu::DynBqMm2Fp4Op op) {
   spec.block = (int)op.getBlockSize();
   spec.ktile = (int)op.getKtile();
   spec.global_x_scale = op.getGlobalXScale().convertToFloat();
+  spec.global_w_scale = op.getGlobalWScale().convertToFloat();
   // The host api picks the kernel variant from this, not from the tensor spec:
   // both scale families are carried as uint8 bytes, and the dynamic IR has no
   // FW_DTYPE for fp8e4m3 anyway.

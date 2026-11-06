@@ -93,12 +93,17 @@ using namespace ppl;
 // The matmul is the block-quant instruction, whose requant operand carries the
 // global activation scale back:
 //   acc[m,n]  = sum_g( (sum_{k in g} xq[m,k]*w[n,k]) * xs[m,g] * ws[n,g] )
-//   out[m,n]  = cast(acc[m,n] * global_x_scale)   ~= sum_k x[m,k]*w[n,k]*ws
-// Note the instruction's internal dequant only knows xs, so global_x_scale MUST
-// ride on 'os'; and because one argument feeds both the pre-scale and 'os', the
-// weight side must have no global scale of its own (or it has to be pre-folded
-// into ws offline - a separate g_w would need os = g_x*g_w, i.e. a second
-// argument).
+//   out[m,n]  = cast(acc[m,n] * os)   ~= sum_k x[m,k]*w[n,k]*ws / global_w_scale
+// Note the instruction's internal dequant only knows xs, so the requant operand
+// MUST ride on 'os'. Because one argument feeds both the pre-scale and 'os',
+// global_x_scale cancels and cannot itself express a weight side global scale -
+// hence the second argument:
+//   os = global_x_scale / global_w_scale
+// global_w_scale is the per-tensor weight global scale of a two-level (NVFP4
+// style) weight, i.e. 1/weight_scale_2. Such a weight stores the RAW
+// quantization byte, which still carries that factor, so os divides it back out.
+// It is 1.0 for a single-level weight, which reduces os to global_x_scale and
+// leaves every pre-existing caller bit-identical.
 //
 // K is processed in tiles: every tile quantizes its own slice, and M and N are
 // tiled inside each core as well (see "in-core M/N tiling" in the impl), so the
@@ -106,7 +111,7 @@ using namespace ppl;
 // tile accumulates along K into one fp32 LMEM accumulator with result_add.
 // requant is applied *after* the accumulation, so the intermediate K tiles pass
 // a literal 0 os (which makes the emitter drop the requant operand entirely) and
-// only the last one passes global_x_scale.
+// only the last one passes out_scale.
 //
 // Scope: any (M, K, N) whose per-core row-tile working set fits LMEM (the tile
 // sizes are derived from an explicit byte budget), any supported block size,
@@ -619,6 +624,7 @@ static bool dqfp4_fits(int m_tile, int n_tile, int wt, int kt, int K, int N,
 template <typename T, typename TS, typename TB, int BM>
 void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
                          TS *ptr_ws, TB *ptr_bias, float global_x_scale,
+                         float global_w_scale,
                          const int M, const int K, const int N,
                          const int core_num, const int block, const int ktile,
                          const int m_tile_req, const int n_tile_req,
@@ -635,6 +641,9 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
   // and the e8m0 exponent scan reads the fp32 exponent field of a *positive*
   // value, so the global scale must be positive.
   assert(global_x_scale > 0.0f);
+  // The weight global scale divides the requant operand, so it is a denominator
+  // and must be positive for the same reason.
+  assert(global_w_scale > 0.0f);
   // block is the fp4 quantization block: 16, 32, 64 or 128, and it must divide K
   assert(block == 16 || block == 32 || block == 64 || block == 128);
   assert(K % block == 0);
@@ -1204,6 +1213,14 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
   // stays within FP4_MAX whatever its value. Both scalars are device-side fp32
   // divisions evaluated once, outside the tile loops.
   const float inv_gxs = 1.0f / global_x_scale;
+  // The requant operand. global_x_scale alone would cancel: the codes carry
+  // x/global_x_scale and the instruction multiplies it back, so the op is a
+  // plain matmul of x against wq*ws. A two-level (NVFP4 style) weight stores
+  // the RAW quantization byte, which still carries the per-tensor weight global
+  // scale, so divide that back out here. One device-side fp32 division, hoisted
+  // out of every loop, and the instruction's requant operand is a scalar it
+  // already takes - no extra work anywhere.
+  const float out_scale = global_x_scale / global_w_scale;
 
   // opt-Bc block-width selection, hoisted OUT of the m0 loop (see the opt-Bc
   // comment below for why). Every input is an m0-invariant kernel argument, so
@@ -1424,7 +1441,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
         if constexpr (BM == 2) {
           auto acc_b = make_tensor<fp32>(ot_b, ot_r);
           tiu::fmm2_bq_f4(acc_b, xq_local, w_local, xs_local, ws_t,
-                          global_x_scale, gshift, false, true);
+                          out_scale, gshift, false, true);
           dim4 bs_r = {1, 1, 1, n_t};
           dim4 bs_off = {0, 0, 0, j};
           // slice of the resident block-wide bias row (no DMA here)
@@ -1434,7 +1451,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
           tiu::cast(out_local, acc_b);
         } else {
           tiu::fmm2_bq_f4(out_local, xq_local, w_local, xs_local, ws_t,
-                          global_x_scale, gshift, false, true);
+                          out_scale, gshift, false, true);
           if constexpr (BM == 1) {
             dim4 bs_r = {1, 1, 1, n_t};
             dim4 bs_off = {0, 0, 0, j};
@@ -1716,14 +1733,14 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
             // fp32->bf16 rounding the instruction now performs itself.
             if constexpr (BM == 2) {
               tiu::fmm2_bq_f4(acc_local, xq_local, w_local, xs_local, ws_t,
-                              global_x_scale, gshift, false, true);
+                              out_scale, gshift, false, true);
             } else {
               tiu::fmm2_bq_f4(out_local, xq_local, w_local, xs_local, ws_t,
-                              global_x_scale, gshift, false, true);
+                              out_scale, gshift, false, true);
             }
           } else {
             tiu::fmm2_bq_f4(acc_local, xq_local, w_local, xs_local, ws_t,
-                            global_x_scale, gshift, true, true);
+                            out_scale, gshift, true, true);
           }
         } else {
           tiu::fmm2_bq_f4(acc_local, xq_local, w_local, xs_local, ws_t, 0.0f,
@@ -1865,7 +1882,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
         if constexpr (BM == 2) {
           auto acc_b = make_tensor<fp32>(ot_b, ot_r);
           tiu::fmm2_bq_f4(acc_b, xq_local, w_local, xs_local, ws_t,
-                          global_x_scale, gshift, false, true);
+                          out_scale, gshift, false, true);
           dim4 bs_r = {1, 1, 1, n_t};
           dim4 bs_off = {0, 0, 0, n0};
           // slice of the resident block-wide bias row (no DMA here)
@@ -1875,7 +1892,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
           tiu::cast(out_local, acc_b);
         } else {
           tiu::fmm2_bq_f4(out_local, xq_local, w_local, xs_local, ws_t,
-                          global_x_scale, gshift, false, true);
+                          out_scale, gshift, false, true);
           if constexpr (BM == 1) {
             dim4 bs_r = {1, 1, 1, n_t};
             dim4 bs_off = {0, 0, 0, n0};
@@ -1933,7 +1950,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
           if constexpr (BM == 2) {
             auto acc_b = make_tensor<fp32>(ot_b, ot_r);
             tiu::fmm2_bq_f4(acc_b, xq_local, w_local, xs_local, ws_t,
-                            global_x_scale, gshift, false, true);
+                            out_scale, gshift, false, true);
             dim4 bs_r = {1, 1, 1, n_t};
             dim4 bs_off = {0, 0, 0, n0};
             auto sub_bias = make_tensor<TB>(bias_b, bs_r);
@@ -1942,7 +1959,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
             tiu::cast(out_local, acc_b);
           } else {
             tiu::fmm2_bq_f4(out_local, xq_local, w_local, xs_local, ws_t,
-                            global_x_scale, gshift, false, true);
+                            out_scale, gshift, false, true);
             if constexpr (BM == 1) {
               dim4 bs_r = {1, 1, 1, n_t};
               dim4 bs_off = {0, 0, 0, n0};
@@ -1984,7 +2001,7 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
           auto w_local = w_t.view<fp4>(w_fp4_r);
           if (k1 + wt >= K) {
             tiu::fmm2_bq_f4(acc_local, xq_local, w_local, xs_local, ws_t,
-                            global_x_scale, gshift, k1 > 0, true);
+                            out_scale, gshift, k1 > 0, true);
           } else {
             tiu::fmm2_bq_f4(acc_local, xq_local, w_local, xs_local, ws_t, 0.0f,
                             gshift, k1 > 0, true);
@@ -2022,13 +2039,15 @@ void dyn_bq_mm2_fp4_impl(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,
 #define DQFP4_KV(NAME, T, TS, BM, BT)                                          \
   __KERNEL__ void NAME(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,      \
                        TS *ptr_ws, BT *ptr_bias, float global_x_scale,         \
-                       const int M, const int K, const int N,                  \
-                       const int core_num, const int block, const int ktile,   \
-                       const int m_tile_req, const int n_tile_req,             \
-                       const int wt_req, const int dump_xq) {                  \
-    dyn_bq_mm2_fp4_impl<T, TS, BT, BM>(                                       \
-        ptr_out, ptr_xq, ptr_x, ptr_w, ptr_ws, ptr_bias, global_x_scale, M, K, \
-        N, core_num, block, ktile, m_tile_req, n_tile_req, wt_req, dump_xq);   \
+                       float global_w_scale, const int M, const int K,         \
+                       const int N, const int core_num, const int block,       \
+                       const int ktile, const int m_tile_req,                  \
+                       const int n_tile_req, const int wt_req,                 \
+                       const int dump_xq) {                                    \
+    dyn_bq_mm2_fp4_impl<T, TS, BT, BM>(                                        \
+        ptr_out, ptr_xq, ptr_x, ptr_w, ptr_ws, ptr_bias, global_x_scale,       \
+        global_w_scale, M, K, N, core_num, block, ktile, m_tile_req,           \
+        n_tile_req, wt_req, dump_xq);                                          \
   }
 // {bf16,fp16} x {e4m3,e8m0} x {none, T-bias, fp32-bias} = 12 entries.
 DQFP4_KV(dyn_bq_mm2_fp4_bf16, bf16, fp8e4m3, 0, float)
@@ -2075,10 +2094,13 @@ DQFP4_KV(dyn_bq_mm2_fp4_fp16_e8m0_biasf32, fp16, uint8, 2, float)
   auto ptr_out_##TAG = malloc<T>(&out_shape_##TAG);                            \
   auto ptr_xq_##TAG = malloc<uint8>(&xb_shape_##TAG);                          \
   float gxs_##TAG = GXS;                                                       \
+  // The __TEST__ weight vectors are single level (the scale byte is the whole \
+  // dequant factor), so the weight global scale stays at its neutral value.   \
+  float gws_##TAG = 1.0f;                                                      \
   int dump_##TAG = 1;                                                          \
   KERNEL(ptr_out_##TAG, ptr_xq_##TAG, ptr_x_##TAG, ptr_w_##TAG,                \
-         ptr_ws_##TAG, (float *)0, gxs_##TAG, M, K, N, DQFP4_CORES, BLOCK,      \
-         KTILE, DQFP4_MTILE, DQFP4_NTILE, DQFP4_WT, dump_##TAG);
+         ptr_ws_##TAG, (float *)0, gxs_##TAG, gws_##TAG, M, K, N, DQFP4_CORES, \
+         BLOCK, KTILE, DQFP4_MTILE, DQFP4_NTILE, DQFP4_WT, dump_##TAG);        \
 
 // Same, with e8m0 weight scales: the bytes are 125..129, i.e. 2^-2..2^2, which
 // mirrors the 0.5..2.0 magnitude range of the fp8e4m3 cases.
@@ -2094,10 +2116,13 @@ DQFP4_KV(dyn_bq_mm2_fp4_fp16_e8m0_biasf32, fp16, uint8, 2, float)
   auto ptr_out_##TAG = malloc<T>(&out_shape_##TAG);                            \
   auto ptr_xq_##TAG = malloc<uint8>(&xb_shape_##TAG);                          \
   float gxs_##TAG = GXS;                                                       \
+  // The __TEST__ weight vectors are single level (the scale byte is the whole \
+  // dequant factor), so the weight global scale stays at its neutral value.   \
+  float gws_##TAG = 1.0f;                                                      \
   int dump_##TAG = 1;                                                          \
   KERNEL(ptr_out_##TAG, ptr_xq_##TAG, ptr_x_##TAG, ptr_w_##TAG,                \
-         ptr_ws_##TAG, (float *)0, gxs_##TAG, M, K, N, DQFP4_CORES, BLOCK,      \
-         KTILE, DQFP4_MTILE, DQFP4_NTILE, DQFP4_WT, dump_##TAG);
+         ptr_ws_##TAG, (float *)0, gxs_##TAG, gws_##TAG, M, K, N, DQFP4_CORES, \
+         BLOCK, KTILE, DQFP4_MTILE, DQFP4_NTILE, DQFP4_WT, dump_##TAG);        \
 
 __TEST__ void dyn_bq_mm2_fp4_test() {
   // Qwen3-4B q_proj at seq_len 1024: M = 1024 tokens, K = hidden 2560,
@@ -2185,10 +2210,11 @@ __TEST__ void dyn_bq_mm2_fp4_test() {
 #define DQFP4_STUB(NAME, T, TS)                                                \
   __KERNEL__ void NAME(T *ptr_out, uint8 *ptr_xq, T *ptr_x, uint8 *ptr_w,      \
                        TS *ptr_ws, float *ptr_bias, float global_x_scale,      \
-                       const int M, const int K, const int N,                  \
-                       const int core_num, const int block, const int ktile,   \
-                       const int m_tile_req, const int n_tile_req,             \
-                       const int wt_req, const int dump_xq) {                  \
+                       float global_w_scale, const int M, const int K,         \
+                       const int N, const int core_num, const int block,       \
+                       const int ktile, const int m_tile_req,                  \
+                       const int n_tile_req, const int wt_req,                 \
+                       const int dump_xq) {                                    \
     return;                                                                    \
   }
 DQFP4_STUB(dyn_bq_mm2_fp4_bf16, bf16, fp8e4m3)

@@ -26,6 +26,7 @@ dyn_bq_mm2_fp4_attr_t top::DynBqMm2Fp4Op::parseParam() {
   p.block_size = getBlockSize();
   p.e8m0_scale = getScaleDtype() == "e8m0";
   p.global_x_scale = getGlobalXScale().convertToFloat();
+  p.global_w_scale = getGlobalWScale().convertToFloat();
   p.ktile = getKtile();
   p.with_bias = !module::isNone(getBias());
   p.batch = 1;
@@ -69,7 +70,7 @@ LogicalResult top::DynBqMm2Fp4Op::inference(InferenceParameter &p) {
   // bias when present (read as f32, matching the kernel's fp32 bias epilogue).
   dyn_bq_mm2_fp4_ref(p.outputs[0], p.inputs[0], p.inputs[1], p.inputs[2], a.M,
                      a.K, a.N, a.block_size, a.e8m0_scale, a.global_x_scale,
-                     a.with_bias ? p.inputs[3] : nullptr,
+                     a.global_w_scale, a.with_bias ? p.inputs[3] : nullptr,
                      /*bias_native_t=*/false, /*out_f16=*/false);
   return success();
 }

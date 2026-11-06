@@ -2309,6 +2309,7 @@ def dyn_bq_mm2_fp4(
     block_size: int = 32,
     scale_dtype: str = 'e4m3',
     global_x_scale: float = 1.0,
+    global_w_scale: float = 1.0,
     ktile: int = 0,
     out_dtype: str = 'float16',
     out_name: str = None,
@@ -2330,6 +2331,11 @@ def dyn_bq_mm2_fp4(
         change the result, only how much of the fp4 range gets used. Leave it at
         1.0 unless a block absmax can fall below 6 * 2^-9 (~0.012 for e4m3),
         where the stored scale would flush to zero and drop that block.
+    global_w_scale: the per-tensor weight global scale of a two-level (NVFP4
+        style) weight, i.e. 1 / weight_scale_2. fp4_block_quantize() writes a
+        single-level scale, so this stays 1.0 here; a caller supplying raw
+        NVFP4 bytes needs it, because the requant operand becomes
+        global_x_scale / global_w_scale.
     ktile: K tile for the on-device quantization chunk; 0 picks the largest one
         that still fits LMEM.
     """
@@ -2341,6 +2347,7 @@ def dyn_bq_mm2_fp4(
     assert block_size in (16, 32, 64, 128), f"block_size must be 16/32/64/128, got {block_size}"
     assert scale_dtype in ("e4m3", "e8m0"), f"scale_dtype must be e4m3 or e8m0, got {scale_dtype}"
     assert global_x_scale > 0, f"global_x_scale must be > 0, got {global_x_scale}"
+    assert global_w_scale > 0, f"global_w_scale must be > 0, got {global_w_scale}"
 
     packed, scale = fp4_block_quantize(weight.buffer, block_size, scale_dtype)
     N, K_half = packed.shape
@@ -2359,6 +2366,7 @@ def dyn_bq_mm2_fp4(
         "block_size": Attr(block_size, "int64"),
         "scale_dtype": Attr(scale_dtype, "string"),
         "global_x_scale": Attr(global_x_scale, "float32"),
+        "global_w_scale": Attr(global_w_scale, "float32"),
         "ktile": Attr(ktile, "int64"),
     }
     output = Tensor(dtype=out_dtype, name=out_name)

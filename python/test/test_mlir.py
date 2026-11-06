@@ -1464,7 +1464,7 @@ class MLIR_IR_TESTER(object):
         Shape, block size and scale dtype are env-tunable so the whole feature
         matrix can be swept without editing the case:
           DQFP4_TEST_M/K/N, DQFP4_TEST_BLOCK (16|32|64|128),
-          DQFP4_TEST_SCALE (e8m0|e4m3), DQFP4_TEST_GXS.
+          DQFP4_TEST_SCALE (e8m0|e4m3), DQFP4_TEST_GXS, DQFP4_TEST_GWS.
         """
         self._run_dyn_bq_mm2_fp4(case_name, None)
 
@@ -1496,6 +1496,11 @@ class MLIR_IR_TESTER(object):
         block_size = int(os.getenv("DQFP4_TEST_BLOCK", "32"))
         scale_dtype = scale_default or os.getenv("DQFP4_TEST_SCALE", "e8m0")
         gxs = float(os.getenv("DQFP4_TEST_GXS", "1.0"))
+        # The weight global scale of a two-level (NVFP4 style) weight: the
+        # requant operand becomes gxs / gws, so a value other than 1 exercises
+        # that path. The packed weight here is single level, so the golden the
+        # interpreter computes has to divide by the same factor.
+        gws = float(os.getenv("DQFP4_TEST_GWS", "1.0"))
 
         input_shapes = [[1, M, K]]
         output_shapes = [[1, M, N]]
@@ -1545,6 +1550,7 @@ class MLIR_IR_TESTER(object):
                                 block_size=block_size,
                                 scale_dtype=scale_dtype,
                                 global_x_scale=gxs,
+                                global_w_scale=gws,
                                 ktile=0,
                                 loc=self._L(block_mlir, "dyn_bq_mm2_fp4"),
                                 ip=ip).output

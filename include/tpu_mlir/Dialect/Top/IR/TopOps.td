@@ -476,12 +476,18 @@ def Top_DynBqMm2Fp4Op : Top_Op<"DynBqMm2Fp4"> {
       xs[m,g]   = fp8e4m3(s[m,g])   or   2^ceil(log2(s[m,g])) for an e8m0 scale
       xq[m,k]   = fp4(x[m,k] / (xs[m,g] * global_x_scale))
       out[m,n]  = sum_g (sum_{k in g} xq[m,k] * wq[n,k]) * xs[m,g] * ws[n,g]
-                  * global_x_scale
+                  * global_x_scale / global_w_scale
     ```
 
     global_x_scale positions the block scales inside the scale dtype's dynamic
-    range and is cancelled again by the instruction's requant operand, so the
-    result is a plain matmul of x against the dequantized weight.
+    range and is cancelled again by the instruction's requant operand, so on its
+    own it does not change the result: the op is a plain matmul of x against
+    wq * ws.
+
+    global_w_scale is the per-tensor weight global scale of a two-level (NVFP4
+    style) weight, i.e. 1 / weight_scale_2. The stored block scale is the raw
+    quantization byte, so it still carries that factor and the requant operand
+    divides it back out. It is 1.0 for a single-level weight.
 
     input:        bf16 or fp16, [..., M, K]; the output has the same dtype.
     weight:       fp4 e2m1 packed two codes per byte (low nibble = even k),
@@ -491,7 +497,8 @@ def Top_DynBqMm2Fp4Op : Top_Op<"DynBqMm2Fp4"> {
                   is an unsigned exponent where the value is 2^(byte-127). The
                   instruction requires the activation scale to have the same
                   dtype, so this also selects the kernel variant.
-    bias:         must be none; the kernel has no bias epilogue.
+    bias:         an optional per-output-channel [N] vector, in fp32 or in the
+                  output dtype; none selects the no-bias kernel variant.
   }];
 
   let arguments = (ins
@@ -502,6 +509,7 @@ def Top_DynBqMm2Fp4Op : Top_Op<"DynBqMm2Fp4"> {
     DefaultValuedAttr<I64Attr, "32">:$block_size,
     DefaultValuedAttr<StrAttr, "\"e4m3\"">:$scale_dtype,
     DefaultValuedAttr<F32Attr, "1.0">:$global_x_scale,
+    DefaultValuedAttr<F32Attr, "1.0">:$global_w_scale,
     DefaultValuedAttr<I64Attr, "0">:$ktile
   );
 

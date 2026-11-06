@@ -76,6 +76,20 @@ float dyn_bq_mm2_fp4_scale_to_f32(float byte, bool e8m0_scale) {
   return e8m0_scale ? e8m0_byte_to_f32(raw) : f8e4m3_to_f32(raw);
 }
 
+void dyn_bq_mm2_fp4_scale_to_bytes(const std::vector<float> &scale,
+                                   float global_w_scale, bool e8m0_scale,
+                                   std::vector<uint8_t> &bytes) {
+  bytes.resize(scale.size());
+  for (size_t i = 0; i < scale.size(); i++) {
+    // Undo the division the W4A16 path baked in, then re-encode. Both encodings
+    // map a zero scale to the zero byte on their own: e4m3 has a 0.0 code, and
+    // e8m0_ceil_log2 clamps a non-positive input to -127, whose byte is 0.
+    const float value = scale[i] * global_w_scale;
+    bytes[i] = e8m0_scale ? e8m0_exponent_to_byte(e8m0_ceil_log2(value))
+                          : f32_to_f8e4m3(value, true);
+  }
+}
+
 float dyn_bq_mm2_fp4_act_scale(float amax, float global_x_scale,
                                bool e8m0_scale) {
   return act_scale(amax, global_x_scale, e8m0_scale).value;
@@ -84,11 +98,16 @@ float dyn_bq_mm2_fp4_act_scale(float amax, float global_x_scale,
 void dyn_bq_mm2_fp4_ref(float *out, const float *x, const float *w,
                         const float *ws, int64_t M, int64_t K, int64_t N,
                         int64_t block, bool e8m0_scale, float global_x_scale,
-                        const float *bias, bool bias_native_t, bool out_f16) {
+                        float global_w_scale, const float *bias,
+                        bool bias_native_t, bool out_f16) {
   const int64_t groups = K / block;
   // One float slot per packed byte, which is how WeightOp::read_as_float()
   // hands a uint8 tensor to the interpreter.
   const int64_t w_row_slots = K / 2;
+  // The requant operand the instruction receives. The kernel hoists this single
+  // fp32 divide out of every loop, so fold it here too and multiply by the
+  // quotient rather than dividing per element: the two round differently.
+  const float out_scale = global_x_scale / global_w_scale;
 
 #pragma omp parallel
   {
@@ -137,10 +156,11 @@ void dyn_bq_mm2_fp4_ref(float *out, const float *x, const float *w,
         // in fp32, adds the fp32 bias there, then drains to the output dtype,
         // so a plain fp32 add here matches bit for bit. The T-bias path
         // (bias_native_t) has the mm2 round to the output dtype FIRST and then
-        // adds the (already T-valued) bias in T, so emulate that: round acc*gxs
-        // to bf16/f16 before the add - the caller's final round to T then
-        // reproduces the kernel's single T add exactly. bias may be null.
-        float res = acc * global_x_scale;
+        // adds the (already T-valued) bias in T, so emulate that: round the
+        // requantized accumulator to bf16/f16 before the add - the caller's
+        // final round to T then reproduces the kernel's single T add exactly.
+        // bias may be null.
+        float res = acc * out_scale;
         if (bias) {
           if (bias_native_t) {
             res = (out_f16 ? F16(res) : BF16(res)) + bias[n];

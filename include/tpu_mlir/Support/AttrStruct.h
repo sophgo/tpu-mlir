@@ -145,6 +145,10 @@ typedef struct {
   // also selects the kernel variant.
   bool e8m0_scale;
   float global_x_scale;
+  // The weight block scale is the raw e4m3/e8m0 byte, which still carries the
+  // per-tensor weight global scale (NVFP4's 1 / weight_scale_2), so the requant
+  // operand is global_x_scale / global_w_scale. 1.0 for a single-level weight.
+  float global_w_scale;
   int64_t ktile;
   std::vector<int64_t> L_shape;
   std::vector<int64_t> R_shape;
