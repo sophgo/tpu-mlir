@@ -15,7 +15,6 @@ using namespace tpu_mlir::backend;
 // GlobalGenInterface
 // =========================================
 void tpu::ChunkGatedDeltaRuleOp::codegen_global_bm1684x() {
-#if 0
   auto op = getOperation();
   auto input_spec = BM168x::get_input_spec(op);
   auto output_spec = BM168x::get_output_spec(op);
@@ -29,9 +28,6 @@ void tpu::ChunkGatedDeltaRuleOp::codegen_global_bm1684x() {
   BM168x::call_ppl_global_func("api_chunk_gated_delta_rule_global", &param,
                                sizeof(param), input_spec->data(),
                                output_spec->data());
-#endif
-  UNREACHABLE_THIS(
-      "Not Support static global codegen for ChunkGatedDeltaRuleOp");
 }
 
 int64_t tpu::ChunkGatedDeltaRuleOp::get_fw_type_bm1684x() {

@@ -68,7 +68,7 @@ LLM_CONVERTERS = [
         "pixel_multiple": 32,
     }),
     (("qwen3_5", "qwen3_5_moe"), "llm.Qwen3_5Converter", "Qwen3_5Converter", {
-        "force_dynamic": True,
+        "force_dynamic": False,
         "pixel_multiple": 32
     }),
     (("qwen2_5_omni", ), "llm.Qwen2_5OConverter", "Qwen2_5OConverter", {}),

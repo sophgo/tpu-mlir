@@ -308,6 +308,7 @@ class LlmConverter(BaseConverter):
                            multi_device: bool = True,
                            symmetric: bool = False,
                            dynamic: bool = False,
+                           force_dynamic: bool = False,
                            addr_mode: str = 'basic'):
         """Build a ``pushd {name} && model_deploy.py ... && popd`` command and
         queue it for parallel execution under ``{name}.log``.
@@ -324,6 +325,7 @@ class LlmConverter(BaseConverter):
 
         * ``symmetric``       -> append ``--q_symmetric``     if ``self.symmetric``
         * ``dynamic``         -> append ``--dynamic``         if ``self.dynamic``
+        * ``force_dynamic``   -> always append ``--dynamic``  (ignore ``self.dynamic``)
         * ``addr_mode``       -> append ``--addr_mode {addr_mode}`` (``basic``
           by default; pass ``'io_alone'`` for cache-style layouts)
         """
@@ -349,7 +351,7 @@ class LlmConverter(BaseConverter):
         deploy_args.append('--high_precision')
         if symmetric:
             deploy_args.append('--q_symmetric')
-        if dynamic and self.dynamic:
+        if force_dynamic or (dynamic and self.dynamic):
             deploy_args.append('--dynamic')
         if self.debug:
             deploy_args.append('--debug')
@@ -2173,12 +2175,12 @@ class LlmConverter(BaseConverter):
                                           new_op, [self.hidden_size, self.intermediate_size],
                                           [batch, len, self.intermediate_size],
                                           do_lora=self.do_lora)
-                    act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                     up_op = self.linear(mlir_gen,
                                         mlp_up,
                                         new_op, [self.hidden_size, self.intermediate_size],
                                         [batch, len, self.intermediate_size],
                                         do_lora=self.do_lora)
+                    act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                     new_op = top.MulOp(mlir_gen.get_tensor_type(
                         [batch, len, self.intermediate_size]), [act_op, up_op],
                                        loc=self.get_loc(mlp_up + ".mul", mlir_gen),

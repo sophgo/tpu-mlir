@@ -370,8 +370,8 @@ struct FuncInputMatch : public OpRewriterPatternEx<FuncOp> {
                        << "; step = check_op"
                        << "; op = " << module::getName(left_op) << "\n";
         });
-        if (isa<tpu::ReshapeOp, tpu::SliceOp, tpu::ConcatOp, tpu::GroupOp>(
-                left_op)) {
+        if (isa<tpu::ReshapeOp, tpu::SliceOp, tpu::ConcatOp, tpu::GroupOp,
+                tpu::A16MatMulOp>(left_op)) {
           DEBUG_WITH_TYPE("group-parallel", {
             llvm::dbgs() << "; action = group-parallel"
                          << "; stage = prepareSameOps"
@@ -519,8 +519,8 @@ struct CommonMatch : public OpRewriterPatternEx3 {
       for (auto left = users.begin(); left != users.end(); left++) {
         auto left_op = *left;
         // inPlace op
-        if (isa<tpu::ReshapeOp, tpu::SliceOp, tpu::ConcatOp, tpu::GroupOp>(
-                left_op)) {
+        if (isa<tpu::ReshapeOp, tpu::SliceOp, tpu::ConcatOp, tpu::GroupOp,
+                tpu::A16MatMulOp>(left_op)) {
           continue;
         }
         if (left_op->hasAttrOfType<BoolAttr>("is_lora") &&
@@ -865,7 +865,7 @@ void doCoreParallelPattern(ModuleOp m) {
   module::applyPatternOnce<FuncInputMatch>(m);
   // then split different pattern to multi cores
   // module::applyPatternOnce<MatMulMatch>(m);
-  module::applyPatternOnce<A16MatMulMatch>(m);
+  // module::applyPatternOnce<A16MatMulMatch>(m);
   //....
   for (auto op : m.getOps<FuncOp>()) {
     for (auto &block : op.getBlocks()) {

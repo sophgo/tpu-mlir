@@ -17,7 +17,7 @@ class Qwen3_5Converter(LlmConverter):
         super().__init__(args, config, loader=loader)
         self.max_pixels = args.max_pixels
         self.do_vit = not getattr(args, 'llm_only', False)
-        self.dynamic = True  # force dynamic
+        self.dynamic = args.dynamic  # follow user flag; static compile supported
         self.rmsnorm_type = WeightType.ZEROCENTERED_RMSNORM
         if self.do_vit:
             # vision config (sets self.pixel_multiple among others)
@@ -60,6 +60,49 @@ class Qwen3_5Converter(LlmConverter):
     def load_pretrained(self, config):
         super().load_pretrained(config)
         self.model_info = QWEN3VL_INFO
+
+    @override
+    def use_small_mask(self):
+        # Qwen3.5: prefill always uses the small attention-mask weight so the
+        # prefill FAttention keeps hitting the fattention_prefill kernel path
+        # (mask_size != 0) in both dynamic and static compile. Decode blocks
+        # never consult this for their own attention (they pass the runtime
+        # mask input with mask_size == 0); it only keeps the shared
+        # attention_mask.weight placeholder referenced in block_cache.
+        return True
+
+    @override
+    def compile_vit(self):
+        # Qwen3.5 static compile: the ViT always needs --dynamic
+        if not self.do_vit:
+            return
+        name = "vit"
+        if self.register_bmodel(name):
+            return
+        vit_q = self.vit_quantize or self.half_precision_quantize
+        if self.half_precision_quantize == 'bf16' and self.vit_f16_out_bf16 and vit_q in ('f16',
+                                                                                          'bf16'):
+            extra_args = ['--quantize f16', '--quant_output_bf16']
+        else:
+            extra_args = [f'--quantize {vit_q}', '--quant_output']
+        vit_info = getattr(self, 'vit_quant_info', None)
+        if vit_q == 'int8':
+            # full W8A8 int8 ViT: needs a calibration table; per-group size is N/A
+            self._ensure_vit_int8_cali_table(name, extra_args)
+        elif vit_info and vit_info.quant_bits != 16:
+            extra_args.append(f'--q_group_size {vit_info.q_group_size}')
+        elif isinstance(self.loader,
+                        GGUFModelHandle) and not getattr(self, 'vit_gguf_float', False):
+            extra_args.append(f'--q_group_size {self.q_group_size}')
+        elif self.quant_mode is not None:
+            extra_args.append(f'--q_group_size {self.q_group_size}')
+        self.submit_deploy_task(
+            name,
+            extra_args,
+            dynamic=True,
+            force_dynamic=True,
+            symmetric=self._detect_vit_symmetric(),
+        )
 
     @override
     def rotary_embedding(self):
@@ -708,12 +751,12 @@ class Qwen3_5Converter(LlmConverter):
                                       new_op, [self.hidden_size, self.intermediate_size],
                                       [batch, len, self.intermediate_size],
                                       do_lora=self.do_lora)
-                act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                 up_op = self.linear(mlir_gen,
                                     mlp_up,
                                     new_op, [self.hidden_size, self.intermediate_size],
                                     [batch, len, self.intermediate_size],
                                     do_lora=self.do_lora)
+                act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                 new_op = top.MulOp(mlir_gen.get_tensor_type([batch, len, self.intermediate_size]),
                                    [act_op, up_op],
                                    loc=self.get_loc(mlp_up + ".mul", mlir_gen),
@@ -1230,12 +1273,12 @@ class Qwen3_5Converter(LlmConverter):
                                           new_op, [self.hidden_size, self.intermediate_size],
                                           [batch, len, self.intermediate_size],
                                           do_lora=self.do_lora)
-                    act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                     up_op = self.linear(mlir_gen,
                                         mlp_up,
                                         new_op, [self.hidden_size, self.intermediate_size],
                                         [batch, len, self.intermediate_size],
                                         do_lora=self.do_lora)
+                    act_op = self.activate(mlir_gen, gate_op, self.hidden_act, mlp_gate)
                     new_op = top.MulOp(mlir_gen.get_tensor_type(
                         [batch, len, self.intermediate_size]), [act_op, up_op],
                                        loc=self.get_loc(mlp_up + ".mul", mlir_gen),
