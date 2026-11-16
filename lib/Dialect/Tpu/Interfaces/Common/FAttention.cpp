@@ -30,6 +30,9 @@ LogicalResult tpu::FAttentionOp::inference(InferenceParameter &p) {
   int M_k = k_shape[1];
   auto kv_head = k_shape[2];
   float scale = getScale().convertToDouble();
+  bool quantized_qk = getQuantizedQk();
+  bool score_scale_fp16 = getScoreScaleFp16();
+  float qk_output_scale = getQkOutputScale().convertToDouble();
   int64_t m_size = (int64_t)batch * q_head * M_q * M_k;
   bool has_mask = !module::isNone(getMask());
   int mask_size = getMaskSize();
@@ -42,14 +45,39 @@ LogicalResult tpu::FAttentionOp::inference(InferenceParameter &p) {
   // Q * K
   dnnl_mm_gqa(p.inputs[0], p.inputs[1], qk_buffer, batch, q_head, kv_head, M_q,
               d, M_k, 0);
-  // * scale
-  if (!is_bf16) {
+  // Quantized ViT path: preserve QK's original integer requantization before
+  // converting the Score tile to FP16. Some graphs perform dequantization and
+  // Attention scaling as two distinct FP16 operations; retain the intermediate
+  // FP16 rounding for those graphs instead of folding both scales in FP32.
+  if (quantized_qk) {
+    int64_t multiplier = getQkMultiplier();
+    int64_t rshift = getQkRshift();
+    int64_t output_zp = getQkOutputZp();
+#pragma omp parallel for schedule(static, omp_schedule(m_size))
+    for (int64_t i = 0; i < m_size; i++) {
+      auto accumulator = static_cast<int64_t>(qk_buffer[i]);
+      auto value = applyMultiplierAndRShift(accumulator, multiplier, rshift,
+                                            tpu::RequantMode::MultiplierShift,
+                                            ROUNDING_HALF_UP) +
+                   output_zp;
+      value = std::max<int64_t>(-128, std::min<int64_t>(127, value));
+      if (score_scale_fp16) {
+        auto dequant =
+            F16(F16(qk_output_scale) * F16(static_cast<float>(value)));
+        qk_buffer[i] = F16(dequant * scale);
+      } else {
+        qk_buffer[i] = F16(static_cast<float>(value) * scale);
+      }
+    }
+  } else if (!is_bf16) {
+    // * scale
     scale = a16_f(scale);
     F16(qk_buffer, qk_buffer, m_size);
   }
 #pragma omp parallel for schedule(static, omp_schedule(m_size))
   for (int64_t i = 0; i < m_size; i++) {
-    qk_buffer[i] *= scale;
+    if (!quantized_qk)
+      qk_buffer[i] *= scale;
     if (has_mask) {
       if (full_mask) {
         int64_t mask_offset = i % ((int64_t)M_q * M_k);
@@ -63,7 +91,7 @@ LogicalResult tpu::FAttentionOp::inference(InferenceParameter &p) {
       }
     }
   }
-  if (!is_bf16) {
+  if (!is_bf16 && !quantized_qk) {
     F16(qk_buffer, qk_buffer, m_size);
   }
   // do softmax
@@ -115,6 +143,8 @@ LogicalResult tpu::FAttentionOp::inference(InferenceParameter &p) {
 
 mlir::Type tpu::FAttentionOp::type_verify(uint64_t opd_idx,
                                           TypeCastMode &mode) {
+  if (getQuantizedQk() && opd_idx < 2)
+    return do_nothing(mode);
   auto mask_size = getMaskSize();
   if (opd_idx == 3 && mask_size > 0) {
     // mask type should be fp32

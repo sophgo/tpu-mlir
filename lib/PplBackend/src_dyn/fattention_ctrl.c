@@ -11,6 +11,7 @@
 #include "fattention_v1.c"
 #include "fattention_v2.c"
 #include "ppl_dyn_fw.h"
+#include "qfattention_v1.c"
 
 extern int tpu_core_num();
 
@@ -74,6 +75,33 @@ void dynamic_glb_flash_attention_layer_ctrl(void *ctx, void *param,
 void dynamic_glb_flash_attention_heigh_prec_layer_ctrl(
     void *ctx, void *param, global_tensor_spec_t *input_spec,
     global_tensor_spec_t *output_spec) {
+  if (input_spec->dtype == FW_DTYPE_INT8) {
+    tpu_kernel_api_qfattention_v1_f16_t *_param =
+        (tpu_kernel_api_qfattention_v1_f16_t *)param;
+    output_spec->dtype = FW_DTYPE_FP16;
+    output_spec->shape[0] = input_spec->shape[0];
+    output_spec->shape[1] = input_spec->shape[1];
+    if (_param->keep_dim) {
+      output_spec->dims = 4;
+      output_spec->shape[2] = input_spec->shape[2];
+      output_spec->shape[3] = input_spec->shape[3];
+    } else {
+      output_spec->dims = 3;
+      output_spec->shape[2] = input_spec->shape[2] * input_spec->shape[3];
+    }
+    _param->ptr_out = output_spec->addr;
+    _param->ptr_q = input_spec[0].addr;
+    _param->ptr_k = input_spec[1].addr;
+    _param->ptr_v = input_spec[2].addr;
+    _param->b = input_spec->shape[0];
+    _param->qm = input_spec->shape[1];
+    _param->kvm = (input_spec + 1)->shape[1];
+    if (_param->g_core_num > tpu_core_num()) {
+      _param->g_core_num = tpu_core_num();
+    }
+    qfattention_v1_f16_entry(_param);
+    return;
+  }
   output_spec->dtype = input_spec->dtype;
   output_spec->shape[0] = input_spec->shape[0];
   output_spec->shape[1] = input_spec->shape[1];

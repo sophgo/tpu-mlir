@@ -5239,7 +5239,8 @@ public:
 
     auto requantIntAxisOp = dyn_cast<tpu::RequantIntAxisOp>(nextOp);
     bool fuse_rq_axis = requantIntAxisOp.getFuseRqAxis();
-    if (!fuse_rq_axis)
+    if (!fuse_rq_axis ||
+        requantIntAxisOp.getQuantMode() != tpu::RequantMode::MultiplierShift)
       return failure();
     auto shape = module::getShape(requantIntAxisOp.getOutput());
     auto quantValueOp =
@@ -5249,24 +5250,24 @@ public:
 
     int channels = shape[shape.size() - 1];
     std::vector<int64_t> new_multi0(channels);
-    std::vector<int64_t> new_rshift0(1);
+    std::vector<int64_t> new_rshift0(channels);
 
     for (int i = 0; i < channels; ++i) {
+      int32_t raw_shift_in_quant;
       if (module::isBM1684X()) {
         new_multi0[i] = quantData[i * 3]; // multi
+        raw_shift_in_quant = quantData[i * 3 + 1];
       } else if (module::isBM1688() || module::isCV84X6()) {
         new_multi0[i] = quantData[i * 2]; // multi
+        raw_shift_in_quant = static_cast<int32_t>(
+            static_cast<int16_t>(quantData[i * 2 + 1] & 0xffff));
       }
+      new_rshift0[i] = std::abs(raw_shift_in_quant);
+      // Fused MatMul passes a single shift to the backend. Keep per-channel
+      // shifts on the standalone RequantIntAxis path when they differ.
+      if (i > 0 && new_rshift0[i] != new_rshift0[0])
+        return failure();
     }
-
-    int32_t raw_shift_in_quant;
-    if (module::isBM1688() || module::isCV84X6()) {
-      raw_shift_in_quant =
-          static_cast<int32_t>(static_cast<int16_t>(quantData[1] & 0xffff));
-    } else {
-      raw_shift_in_quant = quantData[1];
-    }
-    new_rshift0[0] = std::abs(raw_shift_in_quant);
 
     rewriter.setInsertionPoint(op);
     std::vector<int32_t> reshaped_multi0(channels);
@@ -5287,13 +5288,198 @@ public:
         requantIntAxisOp->getLoc(), requantIntAxisOp.getOutput().getType(),
         operands, op->getAttrs());
 
-    // newMatmulOp.setMultipliersAttr(rewriter.getI64ArrayAttr(new_multi0));
+    // Keep N-entry attributes for the existing CPU MatMul reference. The
+    // backend still reads the per-channel multipliers from the weight operand
+    // and uses the first (shared) shift.
+    newMatmulOp.setMultipliersAttr(rewriter.getI64ArrayAttr(new_multi0));
     newMatmulOp.setRshiftsAttr(rewriter.getI64ArrayAttr(new_rshift0));
     newMatmulOp.setFuseRqAttr(rewriter.getBoolAttr(true));
     auto round_mode = requantIntAxisOp.getRoundModeAttr().getValue();
     newMatmulOp.setRoundMode(round_mode);
     rewriter.replaceOp(requantIntAxisOp, newMatmulOp.getResult());
     rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// Expose the feature axis of a quantized gated activation chain to layer-group
+// H slicing without changing element order or activation/cast arithmetic.
+// Derive all extents from the operands; no model-specific feature/token sizes
+// or tile counts are required:
+//
+//   [S,F], [B,S,F] or [B,1,S,F] -> [B,S,F,1] -> chain -> original layout
+//
+// The singleton axis in the four-dimensional form is intentional: only batch
+// and token counts may vary at runtime, while F is fixed by the projections.
+// More general/broadcast layouts keep their original graph. Reshapes remain
+// address-only boundaries; the existing layer-group allocator chooses tiles.
+class ReshapeQuantizedFfnActivationForLocalPattern
+    : public OpRewriterPatternEx4<tpu::ActiveOp> {
+public:
+  ReshapeQuantizedFfnActivationForLocalPattern(
+      mlir::MLIRContext *context, int benefit,
+      const std::vector<RewriterRule> &rules)
+      : OpRewriterPatternEx4<tpu::ActiveOp>(
+            context, "ReshapeQuantizedFfnActivationForLocalPattern", rules,
+            benefit) {}
+
+  LogicalResult matchAndRewriteImpl(tpu::ActiveOp tanh_op,
+                                    PatternRewriter &rewriter) const override {
+    if (getPatternRules().empty() ||
+        (!module::isBM1684X() && !module::isBM1688() && !module::isCV84X6()) ||
+        tanh_op.getMode() != tpu::ActiveMode::TANH || !tanh_op->hasOneUse())
+      return failure();
+
+    auto output_cast = dyn_cast<tpu::CastOp>(*tanh_op.getOutput().user_begin());
+    if (!output_cast)
+      return failure();
+
+    // Preserve either supported placement of the FP32 cast; do not move it
+    // across SiLU, since that would change rounding:
+    //   i8 -> f16 -> f32 -> SiLU(f32) -> Tanh(f32)
+    //   i8 -> f16 -> SiLU(f16) -> f32 -> Tanh(f32)
+    tpu::ActiveOp silu_op = nullptr;
+    tpu::CastOp f32_cast = nullptr;
+    bool silu_is_f32 = false;
+    if (auto direct_silu = tanh_op.getInput().getDefiningOp<tpu::ActiveOp>()) {
+      silu_op = direct_silu;
+      f32_cast = silu_op.getInput().getDefiningOp<tpu::CastOp>();
+      silu_is_f32 = true;
+    } else if (auto cast_before_tanh =
+                   tanh_op.getInput().getDefiningOp<tpu::CastOp>()) {
+      f32_cast = cast_before_tanh;
+      silu_op = f32_cast.getInput().getDefiningOp<tpu::ActiveOp>();
+    }
+    if (!silu_op || silu_op.getMode() != tpu::ActiveMode::SILU ||
+        !silu_op->hasOneUse() || !f32_cast || !f32_cast->hasOneUse())
+      return failure();
+
+    auto f16_cast = (silu_is_f32 ? f32_cast.getInput() : silu_op.getInput())
+                        .getDefiningOp<tpu::CastOp>();
+    if (!f16_cast || !f16_cast->hasOneUse())
+      return failure();
+
+    auto quantized_input = f16_cast.getInput();
+    auto input_type = quantized_input.getType().dyn_cast<RankedTensorType>();
+    auto activation_matmul = quantized_input.getDefiningOp<tpu::MatMulOp>();
+    if (!input_type || input_type.getRank() < 2 || input_type.getRank() > 4 ||
+        !input_type.getElementType().isa<quant::UniformQuantizedType>() ||
+        !module::getStorageType(quantized_input).isSignedInteger(8) ||
+        !activation_matmul || !module::isWeight(activation_matmul.getRight()) ||
+        activation_matmul.getHdimIsBatch() ||
+        activation_matmul.getOutputTranspose())
+      return failure();
+
+    auto shape = module::getShape(quantized_input);
+    if (llvm::any_of(shape, [](int64_t dim) { return dim <= 0; }) ||
+        (shape.size() == 4 && shape[1] != 1) || shape.back() <= 1 ||
+        module::getShape(f16_cast.getOutput()) != shape ||
+        module::getShape(f32_cast.getOutput()) != shape ||
+        module::getShape(silu_op.getOutput()) != shape ||
+        module::getShape(tanh_op.getOutput()) != shape ||
+        module::getShape(output_cast.getOutput()) != shape ||
+        !f16_cast.getWithScale() || !f32_cast.getWithScale() ||
+        !output_cast.getWithScale() ||
+        !module::getStorageType(f16_cast.getOutput()).isF16() ||
+        !module::getStorageType(f32_cast.getOutput()).isF32() ||
+        (silu_is_f32 ? !module::getStorageType(silu_op.getOutput()).isF32()
+                     : !module::getStorageType(silu_op.getOutput()).isF16()) ||
+        !module::getStorageType(tanh_op.getOutput()).isF32() ||
+        !module::getStorageType(output_cast.getOutput()).isF16() ||
+        !output_cast.getOutput().hasOneUse())
+      return failure();
+
+    auto mul_op = dyn_cast<tpu::MulOp>(*output_cast.getOutput().user_begin());
+    if (!mul_op || mul_op.getInputs().size() != 2 ||
+        module::getShape(mul_op.getOutput()) != shape ||
+        !module::getStorageType(mul_op.getOutput()).isF16())
+      return failure();
+    Value other_input = mul_op.getInputs()[0] == output_cast.getOutput()
+                            ? mul_op.getInputs()[1]
+                            : mul_op.getInputs()[0];
+    auto gate_f16_cast = other_input.getDefiningOp<tpu::CastOp>();
+    if (module::getShape(other_input) != shape || !other_input.hasOneUse() ||
+        !gate_f16_cast || !gate_f16_cast.getWithScale() ||
+        !module::getStorageType(other_input).isF16())
+      return failure();
+    auto gate_quantized_input = gate_f16_cast.getInput();
+    auto gate_input_type =
+        gate_quantized_input.getType().dyn_cast<RankedTensorType>();
+    auto gate_matmul = gate_quantized_input.getDefiningOp<tpu::MatMulOp>();
+    if (module::getShape(gate_quantized_input) != shape || !gate_input_type ||
+        !module::getStorageType(gate_quantized_input).isSignedInteger(8) ||
+        !gate_input_type.getElementType().isa<quant::UniformQuantizedType>() ||
+        !gate_matmul || !module::isWeight(gate_matmul.getRight()) ||
+        gate_matmul.getHdimIsBatch() || gate_matmul.getOutputTranspose() ||
+        gate_matmul->getBlock() != f16_cast->getBlock() ||
+        !gate_matmul->isBeforeInBlock(f16_cast))
+      return failure();
+
+    const int64_t batch = shape.size() == 2 ? 1 : shape[0];
+    const int64_t tokens = shape[shape.size() - 2];
+    const int64_t features = shape.back();
+    const std::vector<int64_t> local_shape = {batch, tokens, features, 1};
+    // Explicit inference/copy markers avoid guessing axes by equal extents
+    // (e.g. B == S) and preserve shorter runtime token/batch dimensions.
+    const std::vector<int64_t> input_reshape_shape = {shape.size() == 2 ? 1 : 0,
+                                                      -1, features, 1};
+    std::vector<int64_t> output_reshape_shape(shape.begin(), shape.end());
+    if (shape.size() != 2)
+      output_reshape_shape[0] = 0;
+    output_reshape_shape[shape.size() - 2] = -1;
+    auto none = module::getNoneOp(tanh_op);
+    auto make_reshape = [&](Value input, llvm::ArrayRef<int64_t> out_shape,
+                            llvm::ArrayRef<int64_t> reshape_shape,
+                            llvm::StringRef suffix) {
+      auto loc = module::getLocLike(input, suffix);
+      return rewriter.create<tpu::ReshapeOp>(
+          loc, module::getTypeLike(input, out_shape), ValueRange{input, none},
+          ArrayRef<NamedAttribute>{rewriter.getNamedAttr(
+              "shape", rewriter.getI64ArrayAttr(reshape_shape))});
+    };
+
+    // Keep reshape operations outside the candidate local group. In
+    // particular, placing the gate reshape immediately before Mul splits the
+    // otherwise local-capable Cast/Active/Mul chain because this reshape
+    // changes N/C and therefore fails ReshapeOp::LocalGenSupport(). Move the
+    // independent gate Cast before the activation-input reshape instead; its
+    // result is then simply another group input loaded from global memory.
+    rewriter.setInsertionPoint(f16_cast);
+    auto gate_input =
+        make_reshape(gate_quantized_input, local_shape, input_reshape_shape,
+                     "_ffn_local_gate_input");
+    gate_f16_cast->setOperand(0, gate_input.getOutput());
+    gate_f16_cast.getOutput().setType(
+        module::getTypeLike(gate_f16_cast.getOutput(), local_shape));
+    gate_f16_cast->moveBefore(f16_cast);
+
+    auto activation_input =
+        make_reshape(quantized_input, local_shape, input_reshape_shape,
+                     "_ffn_local_activation_input");
+    f16_cast->setOperand(0, activation_input.getOutput());
+    f16_cast.getOutput().setType(
+        module::getTypeLike(f16_cast.getOutput(), local_shape));
+    f32_cast.getOutput().setType(
+        module::getTypeLike(f32_cast.getOutput(), local_shape));
+    silu_op.getOutput().setType(
+        module::getTypeLike(silu_op.getOutput(), local_shape));
+    tanh_op.getOutput().setType(
+        module::getTypeLike(tanh_op.getOutput(), local_shape));
+    output_cast.getOutput().setType(
+        module::getTypeLike(output_cast.getOutput(), local_shape));
+
+    mul_op.getOutput().setType(
+        module::getTypeLike(mul_op.getOutput(), local_shape));
+
+    rewriter.setInsertionPointAfter(mul_op);
+    auto output = make_reshape(mul_op.getOutput(), shape, output_reshape_shape,
+                               "_ffn_local_output");
+    // Keep the graph's public output name on the restored-layout value. The
+    // internal Mul owns the diagnostic suffix instead of changing the model IO.
+    auto original_output_loc = mul_op.getLoc();
+    mul_op->setLoc(output.getLoc());
+    output->setLoc(original_output_loc);
+    mul_op.getOutput().replaceAllUsesExcept(output.getOutput(), {output});
     return success();
   }
 };
@@ -5433,6 +5619,334 @@ public:
     auto nativeVar_0 = tpu_mlir::tpu::createSplitQuantizedMLP2(
         rewriter, prevMatMulOp, prevMatMulOp->getOperand(0), split_num);
     rewriter.replaceOp(matMulOp, nativeVar_0);
+    return success();
+  }
+};
+
+// Fuse unmasked quantized dot-product Attention with scalar QK requantization:
+//
+//   QK(i8) -> Cast(f32) -> MulConst(scale) -> Cast(f16) -> Softmax
+//           -> PV(f16)
+// or
+//   QK(i8) -> Cast(f16) -> MulConst(scale) -> Softmax -> PV(f16)
+// becomes
+//   FAttention(Q(i8), K(i8), V, quantized_qk=true)
+//
+// Read B, Sq, Sk, H and D from rank-four operands (no fixed token/head counts).
+// The supported layouts are logical BSHD and the equivalent explicit BHSD
+// permutations. Q/K/V must have matching batch/head/feature dimensions; query
+// and key lengths may differ. Keep the conservative D <= 128 kernel envelope.
+// Quantized QK keeps INT8 saturation and Half-Up rounding. The kernel tiles
+// query rows, retains a complete key row for Softmax and avoids a global
+// [B,H,Sq,Sk] score tensor. Unsupported precision/layout/side uses are
+// rejected.
+class FuseQuantizedAttentionToFAttentionPattern
+    : public OpRewriterPatternEx4<tpu::MatMulOp> {
+public:
+  FuseQuantizedAttentionToFAttentionPattern(
+      mlir::MLIRContext *context, int benefit,
+      const std::vector<RewriterRule> &rules)
+      : OpRewriterPatternEx4<tpu::MatMulOp>(
+            context, "FuseQuantizedAttentionToFAttentionPattern", rules,
+            benefit) {}
+
+  LogicalResult matchAndRewriteImpl(tpu::MatMulOp pv_matmul,
+                                    PatternRewriter &rewriter) const override {
+    if (getPatternRules().empty() ||
+        (!module::isBM1684X() && !module::isBM1688() && !module::isCV84X6()))
+      return failure();
+
+    const bool cv84x6_explicit_layout =
+        module::isCV84X6() && !pv_matmul.getHdimIsBatch();
+    tpu::PermuteOp output_permute = nullptr;
+    tpu::PermuteOp value_permute = nullptr;
+
+    // BM1684X/BM1688 retain the logical [B,S,H,D] hdim MatMul. CV84X6
+    // lowering expands it to explicit [B,H,S,D] Permute + MatMul operations,
+    // so accept that equivalent form and remove the final output Permute.
+    if (!cv84x6_explicit_layout) {
+      if (!pv_matmul.getHdimIsBatch() || pv_matmul.getLeftTranspose() ||
+          pv_matmul.getRightTranspose() || pv_matmul.getOutputTranspose() ||
+          pv_matmul.getDoRelu())
+        return failure();
+    } else {
+      if (pv_matmul.getHdimIsBatch() || pv_matmul.getLeftTranspose() ||
+          pv_matmul.getRightTranspose() || pv_matmul.getOutputTranspose() ||
+          pv_matmul.getDoRelu() || !pv_matmul->hasOneUse())
+        return failure();
+      output_permute = dyn_cast<tpu::PermuteOp>(*pv_matmul->getUsers().begin());
+      if (!output_permute || *module::getI64Array(output_permute.getOrder()) !=
+                                 std::vector<int64_t>({0, 2, 1, 3}))
+        return failure();
+      value_permute = pv_matmul.getRight().getDefiningOp<tpu::PermuteOp>();
+      if (!value_permute || !value_permute->hasOneUse() ||
+          *module::getI64Array(value_permute.getOrder()) !=
+              std::vector<int64_t>({0, 2, 1, 3}))
+        return failure();
+    }
+    if (!module::getStorageType(pv_matmul.getInput()).isF16() ||
+        !module::getStorageType(pv_matmul.getRight()).isF16() ||
+        !module::getStorageType(pv_matmul.getOutput()).isF16() ||
+        !module::isNone(pv_matmul.getBias()) || pv_matmul.getFuseRq())
+      return failure();
+
+    auto softmax = pv_matmul.getInput().getDefiningOp<tpu::SoftmaxOp>();
+    if (!softmax || !softmax->hasOneUse() || softmax.getLog() ||
+        softmax.getBeta().convertToDouble() != 1.0)
+      return failure();
+
+    // Supported graphs place the FP16 cast on either side of the scale:
+    //   QK -> Cast(f32) -> Scale(f32) -> Cast(f16) -> Softmax
+    //   QK -> Cast(f16) -> Scale(f16) -> Softmax
+    // Both retain the same INT8 QK MatMul and requantization semantics.
+    tpu::CastOp score_f16_cast = nullptr;
+    tpu::MulConstOp scale_op = nullptr;
+    tpu::CastOp score_f32_cast = nullptr;
+    tpu::MatMulOp qk_matmul = nullptr;
+    bool score_scale_fp16 = false;
+    if (auto direct_scale =
+            softmax.getInput().getDefiningOp<tpu::MulConstOp>()) {
+      scale_op = direct_scale;
+      if (!scale_op->hasOneUse() || scale_op.getDoRelu() ||
+          !module::getStorageType(scale_op.getOutput()).isF16())
+        return failure();
+      score_f16_cast = scale_op.getInput().getDefiningOp<tpu::CastOp>();
+      if (!score_f16_cast || !score_f16_cast->hasOneUse() ||
+          !score_f16_cast.getWithScale() ||
+          !module::getStorageType(score_f16_cast.getOutput()).isF16())
+        return failure();
+      qk_matmul = score_f16_cast.getInput().getDefiningOp<tpu::MatMulOp>();
+      score_scale_fp16 = true;
+    } else {
+      score_f16_cast = softmax.getInput().getDefiningOp<tpu::CastOp>();
+      if (!score_f16_cast || !score_f16_cast->hasOneUse() ||
+          !score_f16_cast.getWithScale() ||
+          !module::getStorageType(score_f16_cast.getOutput()).isF16())
+        return failure();
+      scale_op = score_f16_cast.getInput().getDefiningOp<tpu::MulConstOp>();
+      if (!scale_op || !scale_op->hasOneUse() || scale_op.getDoRelu() ||
+          !module::getStorageType(scale_op.getOutput()).isF32())
+        return failure();
+      score_f32_cast = scale_op.getInput().getDefiningOp<tpu::CastOp>();
+      if (!score_f32_cast || !score_f32_cast->hasOneUse() ||
+          !score_f32_cast.getWithScale() ||
+          !module::getStorageType(score_f32_cast.getOutput()).isF32())
+        return failure();
+      qk_matmul = score_f32_cast.getInput().getDefiningOp<tpu::MatMulOp>();
+    }
+    if (!qk_matmul || !qk_matmul->hasOneUse() || qk_matmul.getLeftTranspose() ||
+        qk_matmul.getOutputTranspose() || qk_matmul.getDoRelu() ||
+        !module::isNone(qk_matmul.getBias()) || qk_matmul.getFuseRq() ||
+        qk_matmul.getInputZp() != 0 || qk_matmul.getRightZp() != 0)
+      return failure();
+    if ((!cv84x6_explicit_layout &&
+         (!qk_matmul.getHdimIsBatch() || !qk_matmul.getRightTranspose())) ||
+        (cv84x6_explicit_layout &&
+         (qk_matmul.getHdimIsBatch() || qk_matmul.getRightTranspose())))
+      return failure();
+
+    auto q_type = qk_matmul.getInput().getType().dyn_cast<RankedTensorType>();
+    auto k_type = qk_matmul.getRight().getType().dyn_cast<RankedTensorType>();
+    auto v_type = (cv84x6_explicit_layout ? value_permute.getInput()
+                                          : pv_matmul.getRight())
+                      .getType()
+                      .dyn_cast<RankedTensorType>();
+    auto score_type =
+        softmax.getOutput().getType().dyn_cast<RankedTensorType>();
+    auto out_type = (cv84x6_explicit_layout ? output_permute.getOutput()
+                                            : pv_matmul.getOutput())
+                        .getType()
+                        .dyn_cast<RankedTensorType>();
+    if (!q_type || !k_type || !v_type || !score_type || !out_type ||
+        q_type.getRank() != 4 || k_type.getRank() != 4 ||
+        v_type.getRank() != 4 || score_type.getRank() != 4 ||
+        out_type.getRank() != 4)
+      return failure();
+
+    if (!q_type.getElementType().isa<quant::UniformQuantizedType>() ||
+        !k_type.getElementType().isa<quant::UniformQuantizedType>() ||
+        !module::getStorageType(qk_matmul.getInput()).isSignedInteger(8) ||
+        !module::getStorageType(qk_matmul.getRight()).isSignedInteger(8) ||
+        !module::getStorageType(qk_matmul.getOutput()).isSignedInteger(8) ||
+        !module::isUniformQuantized(qk_matmul.getOutput()) ||
+        q_type.getElementType()
+                .cast<quant::UniformQuantizedType>()
+                .getZeroPoint() != 0 ||
+        k_type.getElementType()
+                .cast<quant::UniformQuantizedType>()
+                .getZeroPoint() != 0)
+      return failure();
+
+    auto score_qtype = qk_matmul.getOutput()
+                           .getType()
+                           .cast<RankedTensorType>()
+                           .getElementType()
+                           .cast<quant::UniformQuantizedType>();
+    int qk_multiplier = 1;
+    int qk_rshift = 0;
+    if (qk_matmul.getQuantMode() == tpu::RequantMode::MultiplierShift) {
+      // Inspect lengths before accepting scalar requantization; the counted
+      // helper would assert on an unsupported per-channel attribute array.
+      auto multipliers = module::getI64Array(qk_matmul.getMultipliers());
+      auto rshifts = module::getI64Array(qk_matmul.getRshifts());
+      if (multipliers->size() != 1 || rshifts->size() != 1)
+        return failure();
+      qk_multiplier = multipliers->at(0);
+      qk_rshift = rshifts->at(0);
+    } else if (module::isCV84X6() &&
+               qk_matmul.getQuantMode() == tpu::RequantMode::OnlyScale) {
+      if (!qk_matmul.getOutScales().has_value())
+        return failure();
+      auto scales = module::getF64Array(qk_matmul.getOutScales().value());
+      if (scales->size() != 1)
+        return failure();
+      get_scale_and_shift(scales->at(0), qk_multiplier, qk_rshift, 32);
+      if (std::abs(
+              get_fscale_from_multiplier_and_rshift(qk_multiplier, qk_rshift) -
+              scales->at(0)) > 1e-12)
+        return failure();
+    } else {
+      return failure();
+    }
+    if (qk_matmul.getRoundMode() != tpu::RoundMode::HalfUp ||
+        score_qtype.getZeroPoint() != 0)
+      return failure();
+
+    std::vector<int64_t> q_shape(module::getShape(qk_matmul.getInput()).begin(),
+                                 module::getShape(qk_matmul.getInput()).end());
+    std::vector<int64_t> k_shape(module::getShape(qk_matmul.getRight()).begin(),
+                                 module::getShape(qk_matmul.getRight()).end());
+    std::vector<int64_t> v_shape(
+        module::getShape(cv84x6_explicit_layout ? value_permute.getInput()
+                                                : pv_matmul.getRight())
+            .begin(),
+        module::getShape(cv84x6_explicit_layout ? value_permute.getInput()
+                                                : pv_matmul.getRight())
+            .end());
+    const auto score_shape = module::getShape(softmax.getOutput());
+    const auto out_shape_ref =
+        module::getShape(cv84x6_explicit_layout ? output_permute.getOutput()
+                                                : pv_matmul.getOutput());
+    std::vector<int64_t> out_shape(out_shape_ref.begin(), out_shape_ref.end());
+    if (cv84x6_explicit_layout) {
+      if (q_shape[0] != k_shape[0] || q_shape[1] != k_shape[1] ||
+          q_shape[3] != k_shape[2])
+        return failure();
+      q_shape = {q_shape[0], q_shape[2], q_shape[1], q_shape[3]};
+      k_shape = {k_shape[0], k_shape[3], k_shape[1], k_shape[2]};
+    }
+    if (k_shape != v_shape || q_shape != out_shape ||
+        q_shape[0] != k_shape[0] || q_shape[2] != k_shape[2] ||
+        q_shape[3] != k_shape[3] ||
+        llvm::any_of(q_shape, [](int64_t dim) { return dim <= 0; }) ||
+        k_shape[1] <= 0 || q_shape[3] > 128)
+      return failure();
+    if ((!cv84x6_explicit_layout &&
+         (score_shape[0] != q_shape[0] || score_shape[1] != q_shape[1] ||
+          score_shape[2] != q_shape[2] || score_shape[3] != k_shape[1])) ||
+        (cv84x6_explicit_layout &&
+         (score_shape[0] != q_shape[0] || score_shape[1] != q_shape[2] ||
+          score_shape[2] != q_shape[1] || score_shape[3] != k_shape[1])))
+      return failure();
+
+    int64_t softmax_axis = softmax.getAxis();
+    if (softmax_axis < 0)
+      softmax_axis += score_type.getRank();
+    if (softmax_axis != score_type.getRank() - 1)
+      return failure();
+
+    const double attention_scale = scale_op.getConstVal().convertToDouble();
+    if (!std::isfinite(attention_scale) || attention_scale <= 0.0)
+      return failure();
+
+    rewriter.setInsertionPoint(pv_matmul);
+    auto none = module::getNoneOp(pv_matmul);
+    Value fa_q = qk_matmul.getInput();
+    Value fa_k = qk_matmul.getRight();
+    Value fa_v = pv_matmul.getRight();
+    if (cv84x6_explicit_layout) {
+      auto make_bshd_permute = [&](Value input, ArrayRef<int64_t> order,
+                                   ArrayRef<int64_t> shape,
+                                   StringRef suffix) -> Value {
+        auto input_type = input.getType().cast<RankedTensorType>();
+        auto output_type = RankedTensorType::get(
+            shape, input_type.getElementType(), input_type.getEncoding());
+        SmallVector<NamedAttribute> permute_attrs;
+        permute_attrs.push_back(
+            rewriter.getNamedAttr("order", rewriter.getI64ArrayAttr(order)));
+        auto loc = NameLoc::get(rewriter.getStringAttr(
+            module::getName(pv_matmul.getOperation()).str() + suffix.str()));
+        return rewriter
+            .create<tpu::PermuteOp>(loc, output_type, ValueRange{input, none},
+                                    permute_attrs)
+            .getOutput();
+      };
+      fa_q = make_bshd_permute(fa_q, {0, 2, 1, 3}, q_shape, "_q_bshd");
+      fa_k = make_bshd_permute(fa_k, {0, 3, 1, 2}, k_shape, "_k_bshd");
+      fa_v = value_permute.getInput();
+    }
+    SmallVector<Value> operands{fa_q, fa_k, fa_v, none, none};
+    SmallVector<NamedAttribute> attrs;
+    attrs.push_back(rewriter.getNamedAttr(
+        "scale",
+        rewriter.getF64FloatAttr(score_scale_fp16 ? attention_scale
+                                                  : score_qtype.getScale() *
+                                                        attention_scale)));
+    attrs.push_back(
+        rewriter.getNamedAttr("batch", rewriter.getI64IntegerAttr(q_shape[0])));
+    attrs.push_back(rewriter.getNamedAttr(
+        "q_head", rewriter.getI64IntegerAttr(q_shape[2])));
+    attrs.push_back(rewriter.getNamedAttr(
+        "kv_head", rewriter.getI64IntegerAttr(k_shape[2])));
+    attrs.push_back(
+        rewriter.getNamedAttr("dim", rewriter.getI64IntegerAttr(q_shape[3])));
+    attrs.push_back(
+        rewriter.getNamedAttr("mq", rewriter.getI64IntegerAttr(q_shape[1])));
+    attrs.push_back(
+        rewriter.getNamedAttr("mk", rewriter.getI64IntegerAttr(k_shape[1])));
+    attrs.push_back(
+        rewriter.getNamedAttr("keep_dims", rewriter.getBoolAttr(true)));
+    attrs.push_back(
+        rewriter.getNamedAttr("mask_size", rewriter.getSI32IntegerAttr(0)));
+    attrs.push_back(
+        rewriter.getNamedAttr("quantized_qk", rewriter.getBoolAttr(true)));
+    attrs.push_back(rewriter.getNamedAttr(
+        "score_scale_fp16", rewriter.getBoolAttr(score_scale_fp16)));
+    attrs.push_back(rewriter.getNamedAttr(
+        "qk_output_scale", rewriter.getF64FloatAttr(score_qtype.getScale())));
+    attrs.push_back(rewriter.getNamedAttr(
+        "qk_multiplier", rewriter.getI64IntegerAttr(qk_multiplier)));
+    attrs.push_back(rewriter.getNamedAttr(
+        "qk_rshift", rewriter.getI64IntegerAttr(qk_rshift)));
+    attrs.push_back(rewriter.getNamedAttr(
+        "qk_output_zp",
+        rewriter.getI64IntegerAttr(score_qtype.getZeroPoint())));
+
+    auto fattention = rewriter.create<tpu::FAttentionOp>(
+        pv_matmul.getLoc(), out_type, operands, attrs);
+    if (cv84x6_explicit_layout) {
+      rewriter.replaceOp(output_permute, fattention.getOutput());
+      rewriter.eraseOp(pv_matmul);
+      rewriter.eraseOp(value_permute);
+    } else {
+      rewriter.replaceOp(pv_matmul, fattention.getOutput());
+    }
+
+    // All matched score-chain values are required to have one use, so the
+    // replaced chain can be removed immediately and cannot retain a Sq x Sk
+    // address allocation until a later cleanup pass.
+    rewriter.eraseOp(softmax);
+    if (score_f32_cast) {
+      rewriter.eraseOp(score_f16_cast);
+      rewriter.eraseOp(scale_op);
+      rewriter.eraseOp(score_f32_cast);
+    } else {
+      // In the direct FP16 layout Scale consumes Cast, so erase the consumer
+      // first to keep MLIR use-def verification valid.
+      rewriter.eraseOp(scale_op);
+      rewriter.eraseOp(score_f16_cast);
+    }
+    rewriter.eraseOp(qk_matmul);
     return success();
   }
 };
@@ -7505,6 +8019,11 @@ void populateOptimizeBM1684XPatterns(RewritePatternSet *patterns,
                 MatmulTileKPattern, TileLayerNormPattern,
                 SliceAttentionChainPattern>(ctx, 3, rules);
   patterns->add<SplitMixedQuantizedMLPPattern>(ctx, 4);
+  // Run before MatMulHdimBatchPattern (benefit 8). Once surrounding Permutes
+  // are folded, CV84X6 no longer exposes the explicit Q/K layouts needed by
+  // the quantized FAttention matcher.
+  patterns->add<FuseQuantizedAttentionToFAttentionPattern>(ctx, 9, rules);
+  patterns->add<ReshapeQuantizedFfnActivationForLocalPattern>(ctx, 4, rules);
   // patterns->add<MatmulUsePermutePattern>(ctx, 4);
   patterns->add<MultipleSameActivationMatmulMergePattern>(ctx, 3);
   patterns->add<QuantizedSoftmaxPattern>(ctx, 5);

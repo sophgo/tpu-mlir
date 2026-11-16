@@ -2687,11 +2687,28 @@ class TORCH_IR_TESTER(object):
             shape2 = [batch, mk, kv_head, d]
             max = 10
             min = -10
-            self.trace_and_test([shape0, shape1, shape2], Model(), [
-                self.Desc('float32', min, max),
-                self.Desc('float32', min, max),
-                self.Desc('float32', min, max)
-            ])
+            model_name = "{}_{}".format(self.CURRENT_CASE, TORCH_IR_TESTER.ID)
+            self.trace_and_test([shape0, shape1, shape2],
+                                Model(), [
+                                    self.Desc('float32', min, max),
+                                    self.Desc('float32', min, max),
+                                    self.Desc('float32', min, max)
+                                ],
+                                quant_modes=["f16"])
+            with open(model_name + "_f16_final.mlir", encoding="utf-8") as mlir_file:
+                final_mlir = mlir_file.read()
+            # Match the platform guard in MatMul2FAttention. Other platforms
+            # still execute and compare the unfused MatMul/Softmax path.
+            if self.chip in ["bm1684x", "bm1688", "cv186x", "bm1690", "bm1690e", "cv84x6"]:
+                assert '"tpu.FAttention"' in final_mlir, "floating Attention did not fuse"
+            else:
+                assert '"tpu.Softmax"' in final_mlir, "unfused Attention lost Softmax"
+            assert "quantized_qk = true" not in final_mlir
+
+        # Keep the existing floating kernel/API path covered when quantized
+        # Attention dispatch is extended; this case must execute real models.
+        _test_flash_attention(1, 64, 4, 4, 32, 48, False)
+        _test_flash_attention(1, 64, 4, 4, 32, 48, True)
 
         # for test accuracy
         # _test_flash_attention(1, 128, 28, 4, 1, 8193,   True)

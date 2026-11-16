@@ -346,6 +346,9 @@ class TPULANG_IR_TESTER(object):
             "Yuv2rgb": (self.test_Yuv2rgb, Y, Y, Y),
             #### model ####
             "AttenQuantBlock": (self.test_AttenQuant, Y, Y, Y),
+            "QuantizedVitFAttention": (self.test_QuantizedVitFAttention, Y, Y, Y),
+            "QuantizedVitFfnLocal": (self.test_QuantizedVitFfnLocal, Y, Y, Y),
+            "QuantizedVitProjectionRequant": (self.test_QuantizedVitProjectionRequant, Y, Y, Y),
             "Bert": (self.test_Bert, Y, Y, Y),
             # "DeformableAttention": (self.test_DeformableAttention, Y, Y),
             "HModel": (self.test_Model, Y, Y, Y),
@@ -393,6 +396,131 @@ class TPULANG_IR_TESTER(object):
         name = "{}_{}".format(name, TPULANG_IR_TESTER.ID)
         TPULANG_IR_TESTER.ID += 1
         return name
+
+    def write_processor_optimize_config(self, model_name, pattern_names):
+        config = {
+            "rewriter_rules": [{
+                "pattern_name": pattern_name,
+                "params_dtype": {},
+                "params": {}
+            } for pattern_name in pattern_names]
+        }
+        config_name = "{}_{}_int8.tpu_processor_optimize.json".format(model_name, self.chip)
+        with open(config_name, "w", encoding="utf-8") as config_file:
+            json.dump(config, config_file, indent=2)
+            config_file.write("\n")
+
+    def check_final_mlir(self, model_name, required, forbidden=()):
+        final_mlir = "{}_int8_final.mlir".format(model_name)
+        if not os.path.exists(final_mlir):
+            raise RuntimeError("final MLIR not found: {}".format(final_mlir))
+        with open(final_mlir, encoding="utf-8") as mlir_file:
+            mlir_text = mlir_file.read()
+        for marker in required:
+            if marker not in mlir_text:
+                raise RuntimeError("missing '{}' in {}".format(marker, final_mlir))
+        for marker in forbidden:
+            if marker in mlir_text:
+                raise RuntimeError("unexpected '{}' in {}".format(marker, final_mlir))
+
+    def check_quantized_model_output(self, model_name):
+        tpu_output = "{}_int8_tpu_out.npz".format(model_name)
+        model_output = "{}_int8_model_out.npz".format(model_name)
+        with np.load(tpu_output) as reference, np.load(model_output) as candidate:
+            if not reference.files or not candidate.files:
+                raise RuntimeError("empty output archive: {} or {}".format(
+                    tpu_output, model_output))
+            reference_value = reference[reference.files[-1]]
+            candidate_value = candidate[candidate.files[-1]]
+            if reference_value.shape != candidate_value.shape:
+                raise RuntimeError("output shape mismatch: {} != {}".format(
+                    reference_value.shape, candidate_value.shape))
+            np.testing.assert_array_equal(candidate_value, reference_value)
+
+    def check_processor_cpu(self, model_name, inputs, outputs, execute_cpu=True):
+        """Check rewrites before device lowering; optionally compare CPU outputs."""
+        from tools.model_runner import mlir_inference
+        from utils.mlir_shell import _os_system
+
+        tpul.TpuLang.graph.inputs = inputs
+        tpul.TpuLang.graph.outputs = outputs
+        tpul.TpuLang.graph.quantized_type_inference()
+        converter = tpul.TpuLangConverter(name=model_name,
+                                          graph=tpul.TpuLang.graph,
+                                          mode="quantized")
+        tpul.save_input_reference(model_name=model_name, refs=None)
+        tpul.model_transform(model_name, converter)
+        tpul.model_lowering_and_inference(model_name,
+                                          "int8",
+                                          self.chip,
+                                          num_core=self.num_core,
+                                          inference=execute_cpu)
+        optimized_mlir = model_name + "_int8_processor_opt.mlir"
+        _os_system([
+            "tpuc-opt", model_name + "_int8.mlir", "--processor-tpu-optimize", "-o", optimized_mlir
+        ])
+        if not execute_cpu:
+            return optimized_mlir
+        with np.load(model_name + "_in_f32.npz") as saved_inputs:
+            actual = mlir_inference({name: saved_inputs[name]
+                                     for name in saved_inputs.files},
+                                    optimized_mlir,
+                                    dump_all=False)
+        with np.load(model_name + "_int8_tpu_out.npz") as reference:
+            for tensor in outputs:
+                np.testing.assert_array_equal(actual[tensor.name], reference[tensor.name])
+        np.savez(model_name + "_processor_cpu_out.npz",
+                 **{tensor.name: actual[tensor.name]
+                    for tensor in outputs})
+        return optimized_mlir
+
+    def check_bmodel_outputs_close(self,
+                                   reference_model,
+                                   candidate_model,
+                                   max_abs_limit=0.02,
+                                   cosine_limit=0.9999,
+                                   sqnr_limit=50.0):
+        reference_output = "{}_int8_model_out.npz".format(reference_model)
+        candidate_output = "{}_int8_model_out.npz".format(candidate_model)
+        with np.load(reference_output) as reference, np.load(candidate_output) as candidate:
+            if not reference.files or not candidate.files:
+                raise RuntimeError("empty output archive: {} or {}".format(
+                    reference_output, candidate_output))
+            if len(reference.files) != len(candidate.files):
+                raise RuntimeError("output count mismatch: {} != {}".format(
+                    len(reference.files), len(candidate.files)))
+            # Separately built graphs have different generated tensor names;
+            # compare every declared output in order, including side outputs.
+            for output_index, (reference_name,
+                               candidate_name) in enumerate(zip(reference.files, candidate.files)):
+                reference_value = reference[reference_name].astype(np.float64)
+                candidate_value = candidate[candidate_name].astype(np.float64)
+                if reference_value.shape != candidate_value.shape:
+                    raise RuntimeError("output shape mismatch: {} != {}".format(
+                        reference_value.shape, candidate_value.shape))
+                if not np.isfinite(reference_value).all() or not np.isfinite(candidate_value).all():
+                    raise AssertionError("non-finite bmodel A/B output {}".format(output_index))
+
+                difference = reference_value - candidate_value
+                max_abs = float(np.max(np.abs(difference)))
+                reference_flat = reference_value.reshape(-1)
+                candidate_flat = candidate_value.reshape(-1)
+                denominator = np.linalg.norm(reference_flat) * np.linalg.norm(candidate_flat)
+                cosine = (float(np.dot(reference_flat, candidate_flat) / denominator) if denominator
+                          else float(np.array_equal(reference_value, candidate_value)))
+                signal = float(np.sum(reference_flat * reference_flat))
+                noise = float(np.sum(difference * difference))
+                sqnr = (float("inf") if noise == 0.0 else
+                        float(10.0 * np.log10(signal / noise)) if signal else float("-inf"))
+                print(
+                    "bmodel A/B: max_abs={:.8f}, cosine={:.10f}, SQNR={:.4f} dB, output={}".format(
+                        max_abs, cosine, sqnr, output_index))
+                if max_abs > max_abs_limit or cosine < cosine_limit or sqnr < sqnr_limit:
+                    raise AssertionError(
+                        "bmodel A/B precision failed: max_abs={} (limit {}), cosine={} "
+                        "(limit {}), SQNR={} dB (limit {} dB)".format(max_abs, max_abs_limit,
+                                                                      cosine, cosine_limit, sqnr,
+                                                                      sqnr_limit))
 
     @run_in_log_wrapper
     def test_single(self, case: str):
@@ -484,7 +612,7 @@ class TPULANG_IR_TESTER(object):
                          outputs,
                          cmp=True,
                          refs=refs,
-                         dynamic=False,
+                         dynamic=dynamic,
                          asymmetric=asymmetric,
                          no_save=self.no_save,
                          log_level=log_level,
@@ -1505,6 +1633,468 @@ class TPULANG_IR_TESTER(object):
         names.append(_test_model_def([1, 224, 768], 64, 12, 1, 'float16', is_quantized=True))
         names = [n + "_int8" for n in names]
         self.test_model_combine(names, case_name)
+
+    #######################################################################
+    # Quantized ViT FAttention
+    # ------------
+    def test_QuantizedVitFAttention(self, case_name):
+
+        def _test_quantized_vit_fattention(seq,
+                                           q_scale,
+                                           k_scale,
+                                           score_scale,
+                                           qk_rshift,
+                                           batch=1,
+                                           heads=16,
+                                           dim=96,
+                                           kv_seq=None,
+                                           softmax_axis=3,
+                                           extra_score_use=False,
+                                           score_bias=False,
+                                           has_mask=False):
+            kv_seq = seq if kv_seq is None else kv_seq
+            expect_fusion = (dim <= 128 and softmax_axis == 3 and not extra_score_use
+                             and not score_bias and not has_mask)
+            graph_only = score_bias or has_mask
+
+            @tpulang(self.chip)
+            def _compile_attention(enable_fattention):
+                shape = [batch, seq, heads, dim]
+                kv_shape = [batch, kv_seq, heads, dim]
+                q_data = np.random.RandomState(11475).randint(-16, 17, size=shape).astype(np.int8)
+                k_data = np.random.RandomState(11476).randint(-16, 17,
+                                                              size=kv_shape).astype(np.int8)
+                q = tpul.Tensor(dtype="int8", shape=shape, data=q_data, scale=q_scale, zero_point=0)
+                k = tpul.Tensor(dtype="int8",
+                                shape=kv_shape,
+                                data=k_data,
+                                scale=k_scale,
+                                zero_point=0)
+                v = tpul.Tensor(dtype="float16",
+                                shape=kv_shape,
+                                data=rand_data(kv_shape, "float16", -2, 2, seed=11477))
+
+                q_heads = tpul.permute(q, [0, 2, 1, 3])
+                k_heads = tpul.permute(k, [0, 2, 3, 1])
+                v_heads = tpul.permute(v, [0, 2, 1, 3])
+                bias_shape = [batch, heads, 1, kv_seq]
+                bias = (self.coeff_tensor(
+                    bias_shape, "int32", data=np.full(bias_shape, 17, dtype=np.int32))
+                        if score_bias else None)
+                score_i32 = tpul.matmul_int(q_heads,
+                                            k_heads,
+                                            bias,
+                                            input_zp=0,
+                                            right_zp=0,
+                                            out_dtype="int32")
+                score_i8 = tpul.requant_int(score_i32,
+                                            1,
+                                            -qk_rshift,
+                                            0,
+                                            2,
+                                            "int8",
+                                            round_mode="half_up",
+                                            fuse_rq_to_matmul=True)
+                score_f16 = tpul.dequant_int_to_fp(score_i8, score_scale, 0, "float16")
+                scaled_score = tpul.mul(score_f16, 0.10207336523125997)
+                if has_mask:
+                    mask_shape = [batch, heads, seq, kv_seq]
+                    mask = self.coeff_tensor(mask_shape,
+                                             "float16",
+                                             data=rand_data(mask_shape,
+                                                            "float16",
+                                                            -2,
+                                                            2,
+                                                            seed=11478))
+                    scaled_score = tpul.add(scaled_score, mask)
+                probability = tpul.softmax(scaled_score, softmax_axis)
+                context = tpul.matmul(probability, v_heads, out_dtype="float16")
+                output = tpul.permute(context, [0, 2, 1, 3])
+                output = tpul.cast(output,
+                                   "float32",
+                                   out_name="quantized_vit_fattention_output_{}".format(seq))
+
+                model_name = self.unique_name(case_name)
+                if enable_fattention:
+                    from tools.gen_rewriter_config import gen_rewriter_config
+                    # The default config enables guarded rewrites without
+                    # listing model shapes or overriding tile dimensions.
+                    gen_rewriter_config(model_name=model_name,
+                                        chip=self.chip,
+                                        quantize="int8",
+                                        overwrite=True,
+                                        silence=True)
+                else:
+                    self.write_processor_optimize_config(model_name, [])
+                outputs = [output]
+                if extra_score_use:
+                    outputs.append(
+                        tpul.cast(scaled_score, "float32", out_name="attention_score_side_output"))
+                if graph_only:
+                    # These rejected batched bias/mask layouts have no
+                    # supported processor-optimized CPU path in this fixture.
+                    # Check rejection without claiming numerical coverage.
+                    optimized_mlir = self.check_processor_cpu(model_name, [q, k, v],
+                                                              outputs,
+                                                              execute_cpu=False)
+                    with open(optimized_mlir, encoding="utf-8") as mlir_file:
+                        graph = mlir_file.read()
+                    assert '"tpu.Softmax"' in graph and '"tpu.FAttention"' not in graph
+                else:
+                    self.compile_and_check(model_name, [q, k, v],
+                                           outputs,
+                                           is_quantized=True,
+                                           dynamic=True)
+                return model_name
+
+            baseline_model = _compile_attention(False)
+            fused_model = _compile_attention(True)
+            if graph_only:
+                print("Attention rejection: bias={}, mask={}, graph-only PASS".format(
+                    score_bias, has_mask))
+                return
+            self.check_bmodel_outputs_close(baseline_model, fused_model)
+            self.check_final_mlir(baseline_model, ['"tpu.Softmax"'], ['"tpu.FAttention"'])
+            if expect_fusion:
+                self.check_final_mlir(fused_model, ['"tpu.FAttention"', "quantized_qk = true"],
+                                      ['"tpu.Softmax"'])
+            else:
+                self.check_final_mlir(fused_model, ['"tpu.Softmax"'], ['"tpu.FAttention"'])
+            print("Attention shape: B={}, Sq={}, Sk={}, H={}, D={}, fused={}".format(
+                batch, seq, kv_seq, heads, dim, expect_fusion))
+
+        # Cover the real quantization combinations used by the target ViT:
+        # the first block, a mixed Q/K-scale middle block spanning four
+        # query tiles, and the final block.
+        _test_quantized_vit_fattention(64, 0.03125, 0.03125, 4.0, 12)
+        _test_quantized_vit_fattention(256, 0.0625, 0.125, 2.0, 8)
+        _test_quantized_vit_fattention(64, 0.0625, 0.0625, 2.0, 9)
+        # Different batch/head/feature sizes, non-square Attention and query tails.
+        _test_quantized_vit_fattention(48,
+                                       0.0625,
+                                       0.125,
+                                       2.0,
+                                       8,
+                                       batch=2,
+                                       heads=4,
+                                       dim=32,
+                                       kv_seq=80)
+        _test_quantized_vit_fattention(1, 0.0625, 0.0625, 2.0, 8, heads=2, dim=64, kv_seq=37)
+        # Unsupported kernel width, Softmax axis, or observable score must not fuse.
+        _test_quantized_vit_fattention(8, 0.0625, 0.0625, 2.0, 8, heads=2, dim=160)
+        _test_quantized_vit_fattention(8, 0.0625, 0.0625, 2.0, 8, heads=2, dim=32, softmax_axis=2)
+        _test_quantized_vit_fattention(8,
+                                       0.0625,
+                                       0.0625,
+                                       2.0,
+                                       8,
+                                       heads=2,
+                                       dim=32,
+                                       extra_score_use=True)
+        # Default-on configs must retain masked or biased score graphs.
+        _test_quantized_vit_fattention(8, 0.0625, 0.0625, 2.0, 8, heads=2, dim=32, score_bias=True)
+        _test_quantized_vit_fattention(8, 0.0625, 0.0625, 2.0, 8, heads=2, dim=32, has_mask=True)
+
+    #######################################################################
+    # Quantized ViT FFN Local Group
+    # ------------
+    def test_QuantizedVitFfnLocal(self, case_name):
+
+        def _test_ffn(input_shape,
+                      intermediate,
+                      silu_fp32=False,
+                      expect_local=True,
+                      broadcast_gate=False,
+                      extra_activation_use=False):
+            weight_shape = [input_shape[-1], intermediate]
+            input_data = np.random.RandomState(11511).randint(-16, 17,
+                                                              size=input_shape).astype(np.int8)
+            activation_weight_data = np.random.RandomState(11512).randint(
+                -4, 5, size=weight_shape).astype(np.int8)
+            gate_weight_data = np.random.RandomState(11513).randint(
+                -4, 5, size=weight_shape).astype(np.int8)
+
+            def _compile_ffn(enable_ffn_local):
+
+                @tpulang(self.chip)
+                def _compile():
+                    x = tpul.Tensor(dtype="int8",
+                                    shape=input_shape,
+                                    data=input_data,
+                                    scale=0.0625,
+                                    zero_point=0)
+                    activation_weight = self.coeff_tensor(weight_shape,
+                                                          "int8",
+                                                          data=activation_weight_data,
+                                                          scale=0.0625,
+                                                          zero_point=0)
+                    gate_weight = self.coeff_tensor(weight_shape,
+                                                    "int8",
+                                                    data=gate_weight_data,
+                                                    scale=0.0625,
+                                                    zero_point=0)
+
+                    def quantized_matmul(weight, source=x):
+                        result_i32 = tpul.matmul_int(source,
+                                                     weight,
+                                                     input_zp=0,
+                                                     right_zp=0,
+                                                     out_dtype="int32")
+                        return tpul.requant_int(result_i32,
+                                                1,
+                                                -8,
+                                                0,
+                                                2,
+                                                "int8",
+                                                round_mode="half_up",
+                                                rq_axis=-1,
+                                                fuse_rq_to_matmul=True)
+
+                    activation_i8 = quantized_matmul(activation_weight)
+                    gate_source = (tpul.slice(x, starts=[0], ends=[1], axes=[len(input_shape) - 2])
+                                   if broadcast_gate else x)
+                    gate_i8 = quantized_matmul(gate_weight, gate_source)
+                    activation_f16 = tpul.dequant_int_to_fp(activation_i8, 0.0625, 0, "float16")
+                    if silu_fp32:
+                        silu_f32 = tpul.silu(tpul.cast(activation_f16, "float32"))
+                    else:
+                        silu_f32 = tpul.cast(tpul.silu(activation_f16), "float32")
+                    tanh_f16 = tpul.cast(tpul.tanh(silu_f32), "float16")
+                    gate_f16 = tpul.dequant_int_to_fp(gate_i8, 0.0625, 0, "float16")
+                    output = tpul.mul(tanh_f16, gate_f16)
+                    outputs = [output]
+                    if extra_activation_use:
+                        outputs.append(
+                            tpul.cast(activation_f16,
+                                      "float32",
+                                      out_name="ffn_activation_side_output"))
+
+                    model_name = self.unique_name(case_name)
+                    if enable_ffn_local:
+                        from tools.gen_rewriter_config import gen_rewriter_config
+                        gen_rewriter_config(model_name=model_name,
+                                            chip=self.chip,
+                                            quantize="int8",
+                                            overwrite=True,
+                                            silence=True)
+                    else:
+                        self.write_processor_optimize_config(model_name, [])
+                    if expect_local:
+                        self.compile_and_check(model_name, [x],
+                                               outputs,
+                                               is_quantized=True,
+                                               dynamic=True)
+                    else:
+                        # Exercise rejected layouts in the graph/CPU path;
+                        # their unrelated device lowering may be unsupported.
+                        optimized_mlir = self.check_processor_cpu(model_name, [x], outputs)
+                        with open(optimized_mlir, encoding="utf-8") as mlir_file:
+                            assert "ffn_local_activation_input" not in mlir_file.read()
+                    if enable_ffn_local and expect_local:
+                        # Execute the transformed graph directly with CPU reference
+                        # before weight packing, and check restored public shape.
+                        from tools.model_runner import mlir_inference
+                        from utils.mlir_shell import _os_system
+                        optimized_mlir = model_name + "_int8_processor_opt.mlir"
+                        _os_system([
+                            "tpuc-opt", model_name + "_int8.mlir", "--processor-tpu-optimize", "-o",
+                            optimized_mlir
+                        ])
+                        result = mlir_inference({x.name: input_data},
+                                                optimized_mlir,
+                                                dump_all=False)[output.name]
+                        assert result.shape == tuple(input_shape[:-1] + [intermediate])
+                        with np.load(model_name + "_int8_tpu_out.npz") as reference:
+                            np.testing.assert_array_equal(result, reference[output.name])
+                    return model_name
+
+                return _compile()
+
+            baseline_model = _compile_ffn(False)
+            local_model = _compile_ffn(True)
+            if expect_local:
+                self.check_bmodel_outputs_close(baseline_model, local_model)
+                self.check_final_mlir(baseline_model, [], ["ffn_local_activation_input"])
+                self.check_final_mlir(local_model, [
+                    "ffn_local_activation_input", "ffn_local_gate_input", "ffn_local_output",
+                    '"tpu.Group"'
+                ])
+                # Run a smaller token shape through the same compiled dynamic
+                # models to detect reshapes accidentally frozen to the maximum S.
+                from tools.model_runner import model_inference
+                slices = [slice(None)] * len(input_shape)
+                slices[-2] = slice(0, max(1, (input_shape[-2] + 1) // 2))
+                runtime_input = input_data[tuple(slices)].copy()
+                with np.load(baseline_model + "_in_f32.npz") as saved_input:
+                    input_name = saved_input.files[0]
+                reference = model_inference({input_name: runtime_input},
+                                            baseline_model + "_int8.bmodel",
+                                            dump_all=False)
+                with np.load(local_model + "_in_f32.npz") as saved_input:
+                    input_name = saved_input.files[0]
+                actual = model_inference({input_name: runtime_input},
+                                         local_model + "_int8.bmodel",
+                                         dump_all=False)
+                reference_value, actual_value = next(iter(reference.values())), next(
+                    iter(actual.values()))
+                assert actual_value.shape == tuple(list(runtime_input.shape[:-1]) + [intermediate])
+                np.testing.assert_array_equal(actual_value, reference_value)
+            else:
+                with np.load(baseline_model + "_processor_cpu_out.npz") as reference, \
+                     np.load(local_model + "_processor_cpu_out.npz") as actual:
+                    assert len(reference.files) == len(actual.files)
+                    for a, b in zip(reference.files, actual.files):
+                        np.testing.assert_array_equal(reference[a], actual[b])
+            print("FFN shape: input={}, F={}, silu_fp32={}, local={}, broadcast={}, side_use={}".
+                  format(input_shape, intermediate, silu_fp32, expect_local, broadcast_gate,
+                         extra_activation_use))
+
+        _test_ffn([1, 1, 64, 32], 128)
+        _test_ffn([2, 17, 24], 96)
+        _test_ffn([19, 24], 80)
+        _test_ffn([2, 1, 13, 24], 64, silu_fp32=True)
+        _test_ffn([2, 2, 13, 24], 96, expect_local=False)
+        _test_ffn([1, 1, 8, 24], 64, expect_local=False, broadcast_gate=True)
+        _test_ffn([1, 1, 8, 24], 64, expect_local=False, extra_activation_use=True)
+
+    #######################################################################
+    # Quantized ViT Projection MatMul + Per-axis Requant
+    # ------------
+    def test_QuantizedVitProjectionRequant(self, case_name):
+
+        def _test_quantized_vit_projection_requant(seq,
+                                                   input_hidden,
+                                                   output_hidden,
+                                                   different_shifts=False):
+
+            @tpulang(self.chip)
+            def _test_projection():
+                batch, channels = 1, 1
+                input_shape = [batch, channels, seq, input_hidden]
+                # Include positive/negative halfway rounding and INT8 clipping.
+                token_values = np.array([16, -16, 17, -17, 127, -128], dtype=np.int8)
+                input_data = np.broadcast_to(
+                    token_values[np.arange(seq) % len(token_values)].reshape(1, 1, seq, 1),
+                    input_shape).copy()
+                x = tpul.Tensor(dtype="int8",
+                                shape=input_shape,
+                                data=input_data,
+                                scale=0.125,
+                                zero_point=0)
+                weight_data = np.zeros([input_hidden, output_hidden], dtype=np.int8)
+                output_indices = np.arange(output_hidden)
+                weight_data[output_indices % input_hidden, output_indices] = 1
+                weight = self.coeff_tensor([input_hidden, output_hidden],
+                                           "int8",
+                                           data=weight_data,
+                                           scale=0.0625,
+                                           zero_point=0)
+                projection_i32 = tpul.matmul_int(x,
+                                                 weight,
+                                                 input_zp=0,
+                                                 right_zp=0,
+                                                 out_dtype="int32")
+                multipliers = [8 + (index % 16) for index in range(output_hidden)]
+                rshifts = [
+                    -4 - (index % 2 if different_shifts else 0) for index in range(output_hidden)
+                ]
+                projection_i8 = tpul.requant_int(projection_i32,
+                                                 multipliers,
+                                                 rshifts,
+                                                 0,
+                                                 2,
+                                                 "int8",
+                                                 round_mode="half_up",
+                                                 rq_axis=-1,
+                                                 fuse_rq_to_matmul=True)
+                output = tpul.cast(
+                    projection_i8,
+                    "float32",
+                    out_name="quantized_vit_projection_requant_output_{}".format(output_hidden))
+
+                model_name = self.unique_name(case_name)
+                if different_shifts:
+                    # Check fusion rejection and CPU equivalence only. Device
+                    # support for standalone last-axis Requant is separate.
+                    tpul.TpuLang.graph.inputs = [x]
+                    tpul.TpuLang.graph.outputs = [output]
+                    tpul.TpuLang.graph.quantized_type_inference()
+                    converter = tpul.TpuLangConverter(name=model_name,
+                                                      graph=tpul.TpuLang.graph,
+                                                      mode="quantized")
+                    tpul.save_input_reference(model_name=model_name, refs=None)
+                    tpul.model_transform(model_name, converter)
+                    tpul.model_lowering_and_inference(model_name,
+                                                      "int8",
+                                                      self.chip,
+                                                      num_core=self.num_core)
+                else:
+                    self.compile_and_check(model_name, [x], [output],
+                                           is_quantized=True,
+                                           dynamic=True)
+                    self.check_quantized_model_output(model_name)
+
+                # Run the processor-optimized graph through the unchanged CPU
+                # reference too; comparing only the lowered graph misses a
+                # fused MatMul with incompatible requant attribute lengths.
+                from mlir.ir import ArrayAttr, IntegerAttr
+                from tools.model_runner import mlir_inference
+                from utils.mlir_shell import _os_system
+
+                optimized_mlir = model_name + "_int8_processor_opt.mlir"
+                _os_system([
+                    "tpuc-opt", model_name + "_int8.mlir", "--processor-tpu-optimize", "-o",
+                    optimized_mlir
+                ])
+                with Context() as ctx:
+                    ctx.allow_unregistered_dialects = True
+                    with open(optimized_mlir, encoding="utf-8") as mlir_file:
+                        module = Module.parse(mlir_file.read(), ctx)
+                    operations = [
+                        op for function in module.body.operations
+                        if function.operation.name == "func.func"
+                        for block in function.regions[0].blocks for op in block.operations
+                    ]
+                    fused_matmuls = [
+                        op for op in operations if op.operation.name == "tpu.MatMul"
+                        and str(op.operation.attributes["fuse_rq"]) == "true"
+                    ]
+                    if different_shifts:
+                        assert not fused_matmuls, "different shifts must keep standalone Requant"
+                        assert any(op.operation.name == "tpu.RequantIntAxis" for op in operations)
+                    else:
+                        assert len(fused_matmuls) == 1, "projection MatMul/Requant was not fused"
+                        attrs = fused_matmuls[0].operation.attributes
+                        fused_shifts = [
+                            IntegerAttr(value).value for value in ArrayAttr(attrs["rshifts"])
+                        ]
+                        fused_multipliers = [
+                            IntegerAttr(value).value for value in ArrayAttr(attrs["multipliers"])
+                        ]
+                        assert fused_shifts == [4] * output_hidden
+                        assert fused_multipliers == multipliers
+
+                optimized_outputs = mlir_inference({x.name: input_data},
+                                                   optimized_mlir,
+                                                   dump_all=False)
+                np.savez(model_name + "_int8_processor_cpu_out.npz", **optimized_outputs)
+                with np.load(model_name + "_int8_tpu_out.npz") as reference:
+                    np.testing.assert_array_equal(optimized_outputs[output.name],
+                                                  reference[output.name])
+                if not different_shifts:
+                    with np.load(model_name + "_int8_model_out.npz") as model_outputs:
+                        np.testing.assert_array_equal(optimized_outputs[output.name],
+                                                      model_outputs[output.name])
+                    self.check_final_mlir(model_name, ['"tpu.MatMul"', "fuse_rq = true"])
+                print("Projection requant: N={}, different_shifts={}, CPU before/after EQUAL{}".
+                      format(output_hidden, different_shifts,
+                             "" if different_shifts else ", CModel EQUAL"))
+
+            _test_projection()
+
+        _test_quantized_vit_projection_requant(64, 1536, 1536)
+        _test_quantized_vit_projection_requant(8, 1536, 4096)
+        _test_quantized_vit_projection_requant(8, 64, 64, different_shifts=True)
 
     #######################################################################
     # attention quant block
@@ -2528,7 +3118,7 @@ class TPULANG_IR_TESTER(object):
                         for op in walk_operations(module.operation)
                         if op.operation.name == "tpu.MatMul"
                     ]
-            assert matmul_rshifts == [f"[{expected_rshift}]"], \
+            assert matmul_rshifts == [str([expected_rshift] * 4)], \
                 f"unexpected MatMulRQ final rshifts: {matmul_rshifts}"
 
         @tpulang(self.chip)

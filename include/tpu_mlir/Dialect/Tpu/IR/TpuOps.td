@@ -2978,6 +2978,12 @@ def Tpu_FAttentionOp : Tpu_Op<"FAttention", [
     I64Attr:$mk,
     DefaultValuedAttr<BoolAttr, "true">:$keep_dims,
     DefaultValuedAttr<SI32Attr, "0">:$mask_size,
+    DefaultValuedAttr<BoolAttr, "false">:$quantized_qk,
+    DefaultValuedAttr<BoolAttr, "false">:$score_scale_fp16,
+    DefaultValuedAttr<F64Attr, "1.0">:$qk_output_scale,
+    DefaultValuedAttr<I64Attr, "1">:$qk_multiplier,
+    DefaultValuedAttr<I64Attr, "0">:$qk_rshift,
+    DefaultValuedAttr<I64Attr, "0">:$qk_output_zp,
     OptionalAttr<BoolAttr>:$multicore
   );
 

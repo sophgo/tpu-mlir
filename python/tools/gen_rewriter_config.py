@@ -136,7 +136,14 @@ def gen_rewriter_config(model_name: str = "",
                         quantize: str = "",
                         overwrite: bool = False,
                         output: str = "",
-                        silence: bool = False) -> None:
+                        silence: bool = False,
+                        enable_quantized_fattention: bool = True,
+                        enable_ffn_local: bool = True) -> None:
+    """Enable structurally guarded Attention/FFN rewrites without shape presets.
+
+    Each matcher derives dimensions from the graph and rejects unsupported
+    layouts or arithmetic. Callers may independently disable either rewrite.
+    """
 
     config_filename = ""
 
@@ -249,8 +256,13 @@ def gen_rewriter_config(model_name: str = "",
         num_tiles=(4, "int"),
     )
 
+    rule_ReshapeQuantizedFfnActivationForLocalPattern = generate_rewriter_rules(
+        "ReshapeQuantizedFfnActivationForLocalPattern")
+    rule_FuseQuantizedAttentionToFAttentionPattern = generate_rewriter_rules(
+        "FuseQuantizedAttentionToFAttentionPattern")
+
     # Create config with the rewrite rules
-    config = create_config(
+    config_rules = [
         # rule_SplitQuantizedMLP2Pattern_template,
         rule_SplitQuantizedMLP2Pattern_1,
         rule_SplitQuantizedMLP2Pattern_2,
@@ -262,7 +274,13 @@ def gen_rewriter_config(model_name: str = "",
         # rule_MatmulTileKPattern,
         rule_TileLayerNormPattern_1,
         rule_TileLayerNormPattern_2,
-        rule_SliceAttentionChainPattern)
+        rule_SliceAttentionChainPattern,
+    ]
+    if enable_quantized_fattention:
+        config_rules.append(rule_FuseQuantizedAttentionToFAttentionPattern)
+    if enable_ffn_local:
+        config_rules.append(rule_ReshapeQuantizedFfnActivationForLocalPattern)
+    config = create_config(*config_rules)
 
     # Save the config to a file
     save_config(config, config_filename, silence=silence)
@@ -282,8 +300,8 @@ if __name__ == "__main__":
         type=str,
         default="",
         choices=[
-            'bm1688', 'bm1684x', 'bm1684', 'bm1690', 'mars3', 'sgtpuv8', 'sg2380', 'cv183x',
-            'cv182x', 'cv181x', 'cv180x', 'cv190x', 'cv186x', 'cpu'
+            'bm1688', 'bm1684x', 'cv84x6', 'bm1684', 'bm1690', 'mars3', 'sgtpuv8', 'sg2380',
+            'cv183x', 'cv182x', 'cv181x', 'cv180x', 'cv190x', 'cv186x', 'cpu'
         ],
         help="if pass_type is \'tpu_processor_optimize\', set chip type as \'model_deploy\' step")
     parser.add_argument(
@@ -308,6 +326,25 @@ if __name__ == "__main__":
                         type=int,
                         default=0,
                         help="struct_optimize_id for struct_optimize pass")
+    ffn_local = parser.add_mutually_exclusive_group()
+    ffn_local.add_argument("--enable_ffn_local",
+                           dest="enable_ffn_local",
+                           action="store_true",
+                           help="enable supported quantized gated activation reshaping (default)")
+    ffn_local.add_argument("--disable_ffn_local",
+                           dest="enable_ffn_local",
+                           action="store_false",
+                           help="keep original quantized gated activation layouts")
+    quantized_fattention = parser.add_mutually_exclusive_group()
+    quantized_fattention.add_argument("--enable_quantized_fattention",
+                                      dest="enable_quantized_fattention",
+                                      action="store_true",
+                                      help="enable supported quantized Attention fusion (default)")
+    quantized_fattention.add_argument("--disable_quantized_fattention",
+                                      dest="enable_quantized_fattention",
+                                      action="store_false",
+                                      help="keep original quantized Attention chains")
+    parser.set_defaults(enable_ffn_local=True, enable_quantized_fattention=True)
     args = parser.parse_args()
 
     if args.pass_type == "struct_optimize":
@@ -320,5 +357,11 @@ if __name__ == "__main__":
                                    silence=False,
                                    struct_optimize_id=args.struct_optimize_id)
     else:
-        gen_rewriter_config(args.model_name, args.pass_type, args.chip, args.quantize,
-                            args.overwrite, args.output)
+        gen_rewriter_config(args.model_name,
+                            args.pass_type,
+                            args.chip,
+                            args.quantize,
+                            args.overwrite,
+                            args.output,
+                            enable_quantized_fattention=args.enable_quantized_fattention,
+                            enable_ffn_local=args.enable_ffn_local)

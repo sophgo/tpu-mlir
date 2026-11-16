@@ -15,6 +15,7 @@
 #include "fattention_v2.h"
 #include "helper.h"
 #include "ppl_static_host.h"
+#include "qfattention_v1.h"
 #include <assert.h>
 #include <cstdio>
 #include <functional>
@@ -194,6 +195,50 @@ static void fattention_tiling(gaddr_t ptr_dst, gaddr_t ptr_q, gaddr_t ptr_k,
   printf("fattention success!!\n");
 }
 
+// Quantized row-buffered path.  Keep the complete K dimension in LMEM and
+// shrink only the Q-row/head tiles.  This removes the global SxS allocation
+// without changing Softmax into a multi-block online reduction.
+void qfattention_tiling(gaddr_t ptr_dst, gaddr_t ptr_q, gaddr_t ptr_k,
+                        gaddr_t ptr_v, int b, int qm, int kvm, int d,
+                        int q_head, int kv_head, float score_scale,
+                        float qk_output_scale, int score_scale_fp16,
+                        int qk_multiplier, int qk_rshift, int qk_output_zp,
+                        int core_num, int &block_m, int &block_k, int &block_qh,
+                        int &block_kh) {
+  int safe_core_num = std::max(1, core_num);
+  int head_rep = std::max(1, q_head / kv_head);
+  block_k = kvm;
+  block_m = std::min(qm, 64);
+  block_kh = std::max(1, kv_head / safe_core_num);
+  block_qh = block_kh * head_rep;
+  int ret = 0;
+  while (block_m > 0 && block_qh > 0) {
+    printf("qfattention block_m:%d, block_k:%d, block_qh:%d\n", block_m,
+           block_k, block_qh);
+    ret = qfattention_v1_f16(
+        ptr_dst, ptr_q, ptr_k, ptr_v, b, qm, kvm, q_head, kv_head, score_scale,
+        qk_output_scale, score_scale_fp16, qk_multiplier, qk_rshift,
+        qk_output_zp, core_num, d, 1, block_m, block_k, block_qh, block_kh);
+    CHECK_PPL_RET(ret);
+    if (ret == PplL2AddrAssignErr || ret == PplLocalAddrAssignErr) {
+      if (block_kh > 1) {
+        block_kh /= 2;
+        block_qh = block_kh * head_rep;
+      } else if (block_m > 1) {
+        block_m /= 2;
+      } else {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  if (ret != 0) {
+    printf("Error: quantized FAttention block split failed!!!\n");
+    exit(-1);
+  }
+}
+
 // LSE-emitting tiling: same tiling logic as fattention_tiling but always uses
 // the v2 _lse kernels (which additionally write fp32 logsumexp to ptr_lse).
 // ptr_lse goes right after ptr_mask to match the _lse kernel signatures.
@@ -336,6 +381,17 @@ void api_fattention_global(void *param, size_t param_size, void *input_spec,
   auto mask_spec = in_spec + 3;
   const int core_num = get_core_num();
   int block_m, block_k, block_qh, block_kh;
+  if (_param->common.quantized_qk) {
+    qfattention_tiling(
+        out_spec->addr, q_spec->addr, k_spec->addr, v_spec->addr,
+        _param->common.batch, _param->common.mq, _param->common.mk,
+        _param->common.dim, _param->common.q_head, _param->common.kv_head,
+        _param->common.scale, _param->common.qk_output_scale,
+        _param->common.score_scale_fp16 ? 1 : 0, _param->common.qk_multiplier,
+        _param->common.qk_rshift, _param->common.qk_output_zp, core_num,
+        block_m, block_k, block_qh, block_kh);
+    return;
+  }
   // The mask-free prefill kernel synthesises the causal mask in-kernel and
   // does NOT consume an external mask tensor. If the user actually supplied a
   // mask we must honour it -- fall through to the v2 path which adds the
@@ -367,6 +423,12 @@ using DYN_ATTENTION = std::function<int(
     int32_t v8, int32_t v9, int32_t v10, float v11, int32_t v12, int32_t v13,
     int32_t v14, int32_t v15, int32_t v16, int32_t v17, int32_t v18,
     int32_t v19, void *buffer)>;
+using DYN_QATTENTION = std::function<int(
+    unsigned long long v1, unsigned long long v2, unsigned long long v3,
+    unsigned long long v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8,
+    int32_t v9, float v10, float v11, int32_t v12, int32_t v13, int32_t v14,
+    int32_t v15, int32_t v16, int32_t v17, int32_t v18, int32_t v19,
+    int32_t v20, int32_t v21, int32_t v22, void *buffer)>;
 // fill_${OP_NAME}_struct gen automatic by ppl, the differ between ppl kernel
 // func are with extra buffer param and return type
 static DYN_ATTENTION get_dyn_attention_func(bool is_fp16, bool high_precision) {
@@ -388,6 +450,32 @@ int api_dyn_fattention_global(void *param, void *input_spec, void *output_spec,
   tensor_spec_t *in_spec = (tensor_spec_t *)input_spec;
   tensor_spec_t *out_spec = (tensor_spec_t *)output_spec;
   const int core_num = get_core_num();
+  if (_param->common.quantized_qk) {
+    auto q_spec = in_spec;
+    auto k_spec = in_spec + 1;
+    auto v_spec = in_spec + 2;
+    int block_m = 0, block_k = 0, block_qh = 0, block_kh = 0;
+    if (buffer) {
+      qfattention_tiling(
+          out_spec->addr, q_spec->addr, k_spec->addr, v_spec->addr,
+          _param->common.batch, _param->common.mq, _param->common.mk,
+          _param->common.dim, _param->common.q_head, _param->common.kv_head,
+          _param->common.scale, _param->common.qk_output_scale,
+          _param->common.score_scale_fp16 ? 1 : 0, _param->common.qk_multiplier,
+          _param->common.qk_rshift, _param->common.qk_output_zp, core_num,
+          block_m, block_k, block_qh, block_kh);
+    }
+    DYN_QATTENTION func = fill_qfattention_v1_f16_struct;
+    return func(out_spec->addr, q_spec->addr, k_spec->addr, v_spec->addr,
+                _param->common.batch, _param->common.mq, _param->common.mk,
+                _param->common.q_head, _param->common.kv_head,
+                _param->common.scale, _param->common.qk_output_scale,
+                _param->common.score_scale_fp16 ? 1 : 0,
+                _param->common.qk_multiplier, _param->common.qk_rshift,
+                _param->common.qk_output_zp, core_num, _param->common.dim,
+                _param->common.keep_dim ? 1 : 0, block_m, block_k, block_qh,
+                block_kh, buffer);
+  }
   if (_param->common.mask_size == 0 || false == _param->common.hasmask) {
     auto q_spec = in_spec;
     auto k_spec = in_spec + 1;

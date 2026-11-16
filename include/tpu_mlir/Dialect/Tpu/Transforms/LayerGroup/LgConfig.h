@@ -94,7 +94,36 @@ public:
       return default_value;
     }
 
-    return get_config_value<T>(config_name, default_value);
+    auto config_it = method_it->second.find(config_name);
+    if (config_it == method_it->second.end()) {
+      return default_value;
+    }
+
+    return std::visit(
+        [&](auto &&arg) -> T {
+          using U = std::decay_t<decltype(arg)>;
+
+          if constexpr (std::is_same_v<U, T>) {
+            return arg;
+          } else if constexpr (std::is_arithmetic_v<T> &&
+                               std::is_arithmetic_v<U>) {
+            return static_cast<T>(arg);
+          } else if constexpr (std::is_same_v<T, std::string>) {
+            if constexpr (std::is_arithmetic_v<U>) {
+              return std::to_string(arg);
+            } else if constexpr (std::is_same_v<U, bool>) {
+              return arg ? "true" : "false";
+            }
+          } else if constexpr (std::is_same_v<T, bool>) {
+            if constexpr (std::is_arithmetic_v<U>) {
+              return arg != 0;
+            } else if constexpr (std::is_same_v<U, std::string>) {
+              return (arg == "true") || (arg == "1");
+            }
+          }
+          return default_value;
+        },
+        config_it->second);
   }
 
   shape_secs_search_strategy_t get_shape_secs_search_strategy() {

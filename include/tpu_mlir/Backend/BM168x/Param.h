@@ -1674,10 +1674,16 @@ typedef struct flash_attention_common_spec {
   bool has_lse; // true: also write fp32 logsumexp [b,mq,q_head,1]
                 // (FAttentionLseOp)
   // FlexAttentionOp-only fields (zero for FAttention/FAttentionLse):
-  bool has_bitmap; // true: block-sparse skip via block_bitmap
-  int flex_block;  // bitmap granularity (default 128)
-  int qk_d;        // q,k head dim (QK); FlexAttentionOp
-  int v_d;         // v head dim / output dim (AV); FlexAttentionOp
+  bool has_bitmap;       // true: block-sparse skip via block_bitmap
+  int flex_block;        // bitmap granularity (default 128)
+  int qk_d;              // q,k head dim (QK); FlexAttentionOp
+  int v_d;               // v head dim / output dim (AV); FlexAttentionOp
+  bool quantized_qk;     // INT8 Q/K and per-tile INT8 Score requantization
+  bool score_scale_fp16; // INT8 Score -> FP16 dequant -> FP16 attn scale
+  float qk_output_scale; // Score quantization scale before Attention scale
+  int qk_multiplier;
+  int qk_rshift;
+  int qk_output_zp;
 } flash_attention_common_spec_t;
 
 typedef struct flash_attention_global_spec {

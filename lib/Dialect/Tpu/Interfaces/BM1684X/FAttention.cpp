@@ -32,6 +32,12 @@ void tpu::FAttentionOp::codegen_global_bm1684x() {
   common.high_precision = module::isHighPrecision();
   common.keep_dim = getKeepDims();
   common.mask_size = getMaskSize();
+  common.quantized_qk = getQuantizedQk();
+  common.score_scale_fp16 = getScoreScaleFp16();
+  common.qk_output_scale = getQkOutputScale().convertToDouble();
+  common.qk_multiplier = getQkMultiplier();
+  common.qk_rshift = getQkRshift();
+  common.qk_output_zp = getQkOutputZp();
   if (!module::isNone(getBuffer())) {
     // Split-K merge scratch (see FAttentionGlobalBuffer)
     param.buffer_addr = module::getAddress(getBuffer());
@@ -42,6 +48,11 @@ void tpu::FAttentionOp::codegen_global_bm1684x() {
 }
 
 int64_t tpu::FAttentionOp::get_fw_type_bm1684x() {
+  if (getQuantizedQk()) {
+    // Reuse the high-precision controller slot; it dispatches the INT8 input
+    // dtype to qfattention_v1_f16_entry.
+    return PPL_FW_FLASH_ATTENTION_HEIGH_PRECISION;
+  }
   int mask_size = getMaskSize();
   if (mask_size != 0) {
     return PPL_FW_FATTENTION_PREFILL;
@@ -77,6 +88,12 @@ int64_t tpu::FAttentionOp::dyn_codegen_global_bm1684x(void *buffer) {
   common.dim = getDim();
   common.scale = getScale().convertToDouble();
   common.keep_dim = getKeepDims();
+  common.quantized_qk = getQuantizedQk();
+  common.score_scale_fp16 = getScoreScaleFp16();
+  common.qk_output_scale = getQkOutputScale().convertToDouble();
+  common.qk_multiplier = getQkMultiplier();
+  common.qk_rshift = getQkRshift();
+  common.qk_output_zp = getQkOutputZp();
   return BM168x::call_ppl_dyn_func("api_dyn_fattention_global", &param,
                                    input_spec->data(), output_spec->data(),
                                    buffer);

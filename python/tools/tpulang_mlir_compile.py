@@ -60,6 +60,12 @@ def main():
                         default=1,
                         help='core num for current model, default is 1 '
                         '(bm1684x: 1; bm1688: 1 or 2; cv84x6: 1 or 4)')
+    parser.add_argument(
+        '--layer-group-opt',
+        type=int,
+        default=2,
+        choices=[0, 1, 2],
+        help='layer-group mode: 0 disabled, 1 greedy, 2 dynamic programming (default)')
     parser.add_argument('--enable_lghash',
                         action='store_true',
                         default=False,
@@ -90,6 +96,7 @@ def main():
     if args.mode == "f32":
         tpul.mlir_compile_f32(name,
                               args.model_path,
+                              opt=args.layer_group_opt,
                               layer_group_config=args.layer_group_config,
                               dynamic=args.dynamic,
                               num_core=args.num_core,
@@ -102,6 +109,7 @@ def main():
         tpul.mlir_compile_f32(name,
                               args.model_path,
                               mode='f16',
+                              opt=args.layer_group_opt,
                               layer_group_config=args.layer_group_config,
                               dynamic=args.dynamic,
                               num_core=args.num_core,
@@ -113,6 +121,7 @@ def main():
     elif args.mode == "int8":
         tpul.mlir_compile(name,
                           args.model_path,
+                          opt=args.layer_group_opt,
                           layer_group_config=args.layer_group_config,
                           dynamic=args.dynamic,
                           num_core=args.num_core,
@@ -130,6 +139,7 @@ def main():
     print(f"layer_group_config: {args.layer_group_config}")
     print(f"dynamic: {args.dynamic}")
     print(f"num_core: {args.num_core}")
+    print(f"layer_group_opt: {args.layer_group_opt}")
     print(f"enable_lghash: {args.enable_lghash}")
     print(f"lghash_dir: {args.lghash_dir}")
     print(f"enable_affine: {args.enable_affine}")

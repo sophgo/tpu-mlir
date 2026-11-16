@@ -152,8 +152,9 @@ if __name__ == "__main__":
                         type=str,
                         default="",
                         choices=[
-                            'bm1688', 'bm1684x', 'bm1684', 'bm1690', 'mars3', 'sgtpuv8', 'sg2380',
-                            'cv183x', 'cv182x', 'cv181x', 'cv180x', 'cv190x', 'cv186x', 'cpu'
+                            'bm1688', 'bm1684x', 'cv84x6', 'bm1684', 'bm1690', 'mars3', 'sgtpuv8',
+                            'sg2380', 'cv183x', 'cv182x', 'cv181x', 'cv180x', 'cv190x', 'cv186x',
+                            'cpu'
                         ],
                         help="if dialect is \'tpu\', set quantize type as \'model_deploy\' step")
     parser.add_argument("--quantize",
