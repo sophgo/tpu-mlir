@@ -17,6 +17,7 @@ namespace tpu {
 
 extern void
 populateOptPostProcessorBM1684XPatterns(RewritePatternSet *patterns);
+extern void populateMatMulLutPattern(RewritePatternSet *patterns);
 
 class OptPostProcessorPass : public OptPostProcessorBase<OptPostProcessorPass> {
 public:
@@ -26,6 +27,9 @@ public:
     RewritePatternSet patterns(mOp.getContext());
     if (module::isCV184X()) {
       populateOptPostProcessorBM1684XPatterns(&patterns);
+    } else if (module::isCV84X6()) {
+      // Only the matmul-lut fusion is enabled on cv84x6.
+      populateMatMulLutPattern(&patterns);
     }
     applyPatternsAndFoldGreedily(mOp, std::move(patterns));
   }

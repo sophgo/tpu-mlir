@@ -355,7 +355,7 @@ public:
                                            benifit) {}
   LogicalResult matchAndRewriteImpl(tpu::MatMulOp op,
                                     PatternRewriter &rewriter) const override {
-    if (!module::isCV184X())
+    if (!module::isCV184X() && !module::isCV84X6())
       return failure();
     if (op->hasAttr(LocalGenInterface::kLayerGroupAttrName))
       return failure();
@@ -372,6 +372,18 @@ public:
       LutValid = 1;
     }
     if (!(LutValid))
+      return failure();
+    // The fused kernel needs int8 in/table/out, a 256-entry table and no
+    // output transpose.
+    if (op.getOutputTranspose())
+      return failure();
+    auto in_type = module::getStorageType(LutOp.getInput());
+    auto table_type = module::getStorageType(LutOp.getTable());
+    auto out_type = module::getStorageType(LutOp.getOutput());
+    if (!in_type.isInteger(8) || !table_type.isInteger(8) ||
+        !out_type.isInteger(8))
+      return failure();
+    if (module::getNumElements(LutOp.getTable()) != 256)
       return failure();
     std::vector<Value> opds;
     opds.reserve(6); // Input,table,right,bias,mulit,buffer
@@ -390,6 +402,8 @@ public:
     outputLut.replaceAllUsesExcept(new_lutMatMul_op.getOutput(),
                                    new_lutMatMul_op);
     LutOp.erase();
+    // MatMul has no memory effect interface, so erase it explicitly.
+    rewriter.eraseOp(op);
     return success();
   }
 };
@@ -518,6 +532,10 @@ void populateOptPostProcessorBM1684XPatterns(RewritePatternSet *patterns) {
   patterns->add<FuseCastAddPattern, MoveReshapePattern,
                 FuseLayerNormCastPattern, FuseMatMulLutPattern,
                 ActiveCastFusePattern, FuseSoftmaxCastPattern>(ctx, 10);
+}
+
+void populateMatMulLutPattern(RewritePatternSet *patterns) {
+  patterns->add<FuseMatMulLutPattern>(patterns->getContext(), 10);
 }
 } // namespace tpu
 
