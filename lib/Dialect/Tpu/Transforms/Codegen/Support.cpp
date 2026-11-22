@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "tpu_mlir/Dialect/Tpu/Transforms/Codegen/Support.h"
+#include "tpu_mlir/Interfaces/GlobalGenInterface.h"
 
 namespace tpu_mlir {
 namespace tpu {
@@ -134,7 +135,17 @@ void DoPatternsForDynamic(ModuleOp m) {
     applyPatternsAndFoldGreedily(func, std::move(patterns));
     // set flags for multi core
     func.walk([&](Operation *op) {
-      if (module::isOpInBlock(op)) {
+      const bool inBlock = module::isOpInBlock(op);
+      const bool dynMulticore =
+          !inBlock && isa<DynGlobalGenInterface>(op) &&
+          !op->hasAttrOfType<IntegerAttr>(CodegenAttr::CORE_ID) &&
+          hasDynMultiCoreApi(op);
+      if (dynMulticore) {
+        op->setAttr("dyn_multicore", BoolAttr::get(m.getContext(), true));
+      } else {
+        op->removeAttr("dyn_multicore");
+      }
+      if (inBlock) {
         return;
       }
       if (auto core_split = dyn_cast<tpu::CoreSplitOp>(op)) {
@@ -176,7 +187,7 @@ void DoPatternsForDynamic(ModuleOp m) {
           former_op->setAttr(CodegenAttr::SYNC_ALL_END,
                              BoolAttr::get(op->getContext(), true));
         }
-      } else if (op->hasAttrOfType<BoolAttr>("multicore")) {
+      } else if (dynMulticore || op->hasAttrOfType<BoolAttr>("multicore")) {
         op->setAttr(CodegenAttr::SYNC_ALL_BEGIN,
                     BoolAttr::get(op->getContext(), true));
         op->setAttr(CodegenAttr::SYNC_ALL_END,

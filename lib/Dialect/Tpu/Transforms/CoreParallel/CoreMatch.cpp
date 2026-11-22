@@ -363,6 +363,8 @@ struct FuncInputMatch : public OpRewriterPatternEx<FuncOp> {
       auto users = arg.getUsers();
       for (auto left = users.begin(); left != users.end(); left++) {
         auto left_op = *left;
+        if (left_op->hasAttrOfType<BoolAttr>("dyn_multicore"))
+          continue;
         // inPlace op
         DEBUG_WITH_TYPE("group-parallel", {
           llvm::dbgs() << "; action = group-parallel"
@@ -518,6 +520,8 @@ struct CommonMatch : public OpRewriterPatternEx3 {
       auto users = value.getUsers();
       for (auto left = users.begin(); left != users.end(); left++) {
         auto left_op = *left;
+        if (left_op->hasAttrOfType<BoolAttr>("dyn_multicore"))
+          continue;
         // inPlace op
         if (isa<tpu::ReshapeOp, tpu::SliceOp, tpu::ConcatOp, tpu::GroupOp,
                 tpu::A16MatMulOp>(left_op)) {

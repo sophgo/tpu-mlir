@@ -2105,9 +2105,10 @@ void BMCodegen::codegen_ir(Operation *op, SubnetIr *subnet_ir_) {
 }
 
 static bool run_multi_core(FuncOp func) {
+  const bool isDynamic = getRunMode(func) == RunMode::TPU_DYNAMIC;
   // Runtime dependent shapes diverge on cores that skip the producing ops,
   // they corrupt the shared tensors.
-  if (getRunMode(func) == RunMode::TPU_DYNAMIC) {
+  if (isDynamic) {
     bool data_dependent_shape = false;
     func.walk([&](Operation *op) {
       if (isa<tpu::NonZeroOp, tpu::NmsOp, tpu::SortOp, tpu::YoloDetectionOp,
@@ -2133,6 +2134,16 @@ static bool run_multi_core(FuncOp func) {
   }
   bool multi_core = false;
   func.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (isDynamic) {
+      auto dyn = op->getAttrOfType<BoolAttr>("dyn_multicore");
+      auto core = op->getAttrOfType<IntegerAttr>(CodegenAttr::CORE_ID);
+      if ((dyn && dyn.getValue()) ||
+          (core && core.getInt() > 0 && isa<DynGlobalGenInterface>(op) &&
+           !module::isOpInBlock(op))) {
+        multi_core = true;
+        return WalkResult::interrupt();
+      }
+    }
     if (isa<tpu::GroupParallelOp, tpu::CoreParallelOp, tpu::CoreSplitOp,
             tpu::CoreJoinOp>(op)) {
       multi_core = true;

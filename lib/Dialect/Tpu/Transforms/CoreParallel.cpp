@@ -10,6 +10,7 @@
 #include "tpu_mlir/Dialect/Tpu/Transforms/CoreParallel/CoreParallel.hpp"
 #include "tpu_mlir/Backend/BM168x/BM1684X.h"
 #include "tpu_mlir/Dialect/Tpu/IR/TpuOps.h"
+#include "tpu_mlir/Dialect/Tpu/Transforms/Codegen/Support.h"
 #include "tpu_mlir/Dialect/Tpu/Transforms/Passes.h"
 #include "llvm/Support/FormatVariadic.h"
 
@@ -336,6 +337,17 @@ public:
     }
     auto modules = module::getAllModules();
     for (auto m : *modules) {
+      for (auto func : m.getOps<FuncOp>()) {
+        if (getRunMode(func) != RunMode::TPU_DYNAMIC)
+          continue;
+        func.walk([&](Operation *op) {
+          if (!module::isOpInBlock(op) &&
+              !op->hasAttrOfType<IntegerAttr>(CodegenAttr::CORE_ID) &&
+              hasDynMultiCoreApi(op)) {
+            op->setAttr("dyn_multicore", BoolAttr::get(m.getContext(), true));
+          }
+        });
+      }
       // do core match first
       doCoreParallelPattern(m);
       // do specific
@@ -349,7 +361,11 @@ public:
           groupParallelDistribute(groupParallelOp, num_core);
           return WalkResult::skip();
         }
-        if (supportMultiCore(op)) {
+        auto func = op->getParentOfType<FuncOp>();
+        auto dyn = op->getAttrOfType<BoolAttr>("dyn_multicore");
+        if (func && getRunMode(func) == RunMode::TPU_DYNAMIC
+                ? dyn && dyn.getValue()
+                : supportMultiCore(op)) {
           return WalkResult::skip();
         }
         if (op->hasAttr("do_core_parallel") &&

@@ -23,6 +23,7 @@ struct CodegenAttr {
 };
 
 void DoPatternsForDynamic(ModuleOp m);
+bool hasDynMultiCoreApi(Operation *op);
 
 } // namespace tpu
 } // namespace tpu_mlir

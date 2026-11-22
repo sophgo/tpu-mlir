@@ -736,6 +736,7 @@ def Tpu_ActiveOp : Tpu_Op<"Active", [
     OptionalAttr<F64ArrayAttr>:$coeffs,
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -851,6 +852,7 @@ def Tpu_AddOp : Tpu_Op<"Add", [
     OptionalAttr<F64ArrayAttr>:$f8_scales, // for fp8 quant
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -1281,6 +1283,7 @@ def Tpu_CastOp : Tpu_Op<"Cast", [
     DefaultValuedAttr<BoolAttr, "true">:$with_scale, //for BM1684
     DefaultValuedAttr<Tpu_RoundModeAttr, "tpu::RoundMode::HalfAwayFromZero">:$round_mode,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
   let results = (outs AnyRankedTensor:$output);
@@ -1789,6 +1792,7 @@ def Tpu_Conv2DOp : Tpu_Op<"Conv2D", [SupportFuseRelu,
     DefaultValuedAttr<BoolAttr, "true">:$support_compress,
     OptionalAttr<Tpu_CompressAttr>:$compress_info,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -2849,6 +2853,7 @@ def Tpu_DivOp : Tpu_Op<"Div", [
     DefaultValuedAttr<SI32Attr, "0">:$rshift,
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -3874,6 +3879,7 @@ def Tpu_LayerNormOp : Tpu_Op<"LayerNorm", [
     SI32Attr:$axis,
     F64Attr:$eps,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
   let results = (outs
@@ -4886,6 +4892,7 @@ def Tpu_MatMulOp : Tpu_Op<"MatMul", [
     AnyTensorOrNone:$buffer,
     DefaultValuedAttr<Tpu_RoundModeAttr, "tpu::RoundMode::HalfAwayFromZero">:$round_mode,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel,
     DefaultValuedAttr<DqTypeAttr, "\"NONE\"">:$dq_type,
     DefaultValuedAttr<I64Attr, "0">:$q_group_size
@@ -5455,6 +5462,7 @@ def Tpu_MulConstOp : Tpu_Op<"MulConst", [
     DefaultValuedAttr<SI32Attr, "0">:$rshift,
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
   let hasCanonicalizer = 1;
@@ -5507,6 +5515,7 @@ def Tpu_MulOp : Tpu_Op<"Mul",
     OptionalAttr<F64ArrayAttr>:$out_f8_scales,
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -7567,6 +7576,7 @@ def Tpu_SoftmaxOp : Tpu_Op<"Softmax", [
     DefaultValuedAttr<F64Attr, "1.0">:$beta,
     DefaultValuedAttr<Tpu_RoundModeAttr, "tpu::RoundMode::HalfAwayFromZero">:$round_mode,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 
@@ -7845,6 +7855,7 @@ def Tpu_SubOp : Tpu_Op<"Sub",
     OptionalAttr<F64ArrayAttr>:$f8_scales, // for fp8 quant
     OptionalAttr<Tpu_LayerGroupAttr>:$ginfo,
     OptionalAttr<BoolAttr>:$multicore,
+    OptionalAttr<BoolAttr>:$dyn_multicore,
     OptionalAttr<BoolAttr>:$do_core_parallel
   );
 

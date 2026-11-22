@@ -388,6 +388,143 @@ size_t dynamic_layer::write_global_ir_impl(void *buffer, bool feign) {
   }
 }
 
+// Firmware validates runtime shapes, addresses and parameters before splitting.
+static bool isDynMultiCoreFloat(Value value) {
+  auto type = module::getStorageType(value);
+  return type.isF32() || type.isF16() || type.isBF16();
+}
+
+static bool isDynMultiCoreShape(Value value) {
+  auto shape = module::getShape(value);
+  if (shape.empty() || shape.size() > 8)
+    return false;
+  int64_t elements = 1;
+  for (auto dim : shape) {
+    if (dim <= 0 || dim > INT32_MAX / elements)
+      return false;
+    elements *= dim;
+  }
+  return true;
+}
+
+static bool isDynMultiCoreConv(Operation *op) {
+  auto conv = dyn_cast<tpu::Conv2DOp>(op);
+  return conv && supportMultiCore(op) && conv.support_multi_core() &&
+         isDynMultiCoreFloat(conv.getInput());
+}
+
+static bool isDynMultiCoreFC(Operation *op) {
+  auto fc = dyn_cast<tpu::MatMulOp>(op);
+  if (!fc || fc.getLeftTranspose() || fc.getRightTranspose() ||
+      fc.getOutputTranspose() || fc.getHdimIsBatch() || fc.getDoRelu() ||
+      !module::isNone(fc.getBuffer()) ||
+      fc.get_fw_type_bm1684x() != FW_BMNET_FC)
+    return false;
+  auto dtype = module::getStorageType(fc.getInput());
+  if (dtype.isInteger(8) && module::isUniformQuantized(fc.getInput()))
+    return module::getStorageType(fc.getRight()).isInteger(8) &&
+           module::getStorageType(fc.getOutput()).isInteger(8) &&
+           (fc.getFuseRq() == !module::isNone(fc.getMulti()));
+  return (dtype.isF16() || dtype.isBF16()) && !fc.getFuseRq() &&
+         module::isNone(fc.getMulti());
+}
+
+static bool isDynMultiCoreBatchMatMul(Operation *op) {
+  auto mm = dyn_cast<tpu::MatMulOp>(op);
+  if (!mm || mm.getLeftTranspose() || mm.getRightTranspose() ||
+      mm.getOutputTranspose() || mm.getHdimIsBatch() || mm.getDoRelu() ||
+      mm.getFuseRq() || !module::isNone(mm.getBias()) ||
+      !module::isNone(mm.getMulti()) || !module::isNone(mm.getBuffer()) ||
+      mm.get_fw_type_bm1684x() != FW_BMNET_BATCH_MATMUL)
+    return false;
+  return module::getShape(mm.getInput()).size() == 3 &&
+         module::getShape(mm.getRight()).size() == 3 &&
+         module::getStorageType(mm.getInput()).isF16() &&
+         module::getStorageType(mm.getRight()).isF16() &&
+         module::getStorageType(mm.getOutput()).isF16();
+}
+
+static bool isDynMultiCoreSoftmax(Operation *op) {
+  auto softmax = dyn_cast<tpu::SoftmaxOp>(op);
+  if (!softmax || softmax.getLog() || !module::isNone(softmax.getTable()))
+    return false;
+  auto input = softmax.getInput();
+  auto shape = module::getShape(input);
+  auto dtype = module::getStorageType(input);
+  return shape.size() >= 2 && softmax.getAxis() == int64_t(shape.size() - 1) &&
+         isDynMultiCoreFloat(input) &&
+         dtype == module::getStorageType(softmax.getOutput());
+}
+
+// Keep Cast element widths in sync with firmware ew_dtype_bytes().
+static bool isDynMultiCoreCastType(Value value) {
+  auto type = module::getStorageType(value);
+  return type.isF32() || type.isF16() || type.isBF16() || type.isInteger(8) ||
+         type.isInteger(16) || type.isInteger(32);
+}
+
+static bool isDynMultiCoreEW(Operation *op) {
+  if (op->getNumResults() != 1 ||
+      !isa<tpu::ActiveOp, tpu::CastOp, tpu::AddOp, tpu::LayerNormOp, tpu::MulOp,
+           tpu::SubOp, tpu::DivOp, tpu::MulConstOp>(op))
+    return false;
+  if (isa<tpu::ActiveOp, tpu::CastOp, tpu::MulConstOp>(op) &&
+      op->getNumOperands() != 1)
+    return false;
+  if (isa<tpu::AddOp, tpu::MulOp, tpu::SubOp, tpu::DivOp>(op) &&
+      op->getNumOperands() != 2)
+    return false;
+  auto input = op->getOperand(0);
+  auto output = op->getResult(0);
+  const bool castLike = isa<tpu::CastOp>(op);
+  auto okType = [&](Value v) {
+    return castLike ? isDynMultiCoreCastType(v) : isDynMultiCoreFloat(v);
+  };
+  if (!okType(input) || !okType(output) || !isDynMultiCoreShape(output))
+    return false;
+  auto shape = module::getShape(output);
+  if (shape.size() < 2)
+    return false;
+  size_t axis = 0;
+  while (axis + 1 < shape.size() && shape[axis] == 1)
+    ++axis;
+  if (shape[axis] < module::getCoreNum())
+    return false;
+  int64_t rowElements = module::getNumElements(output) / shape[axis];
+
+  if (isa<tpu::AddOp, tpu::SubOp, tpu::MulOp, tpu::DivOp>(op)) {
+    auto rhs = op->getOperand(1);
+    auto lhsShape = module::getShape(input);
+    auto rhsShape = module::getShape(rhs);
+    if (lhsShape != rhsShape) {
+      auto dtype = module::getStorageType(output);
+      if (lhsShape.size() != shape.size() || rhsShape.size() != shape.size() ||
+          module::getStorageType(input) != dtype ||
+          module::getStorageType(rhs) != dtype)
+        return false;
+      // Firmware checks slice alignment for both operands at runtime.
+      int64_t perCore = shape[axis] / module::getCoreNum();
+      return perCore * rowElements * (int64_t)module::getDtypeSize(output) %
+                 64 ==
+             0;
+    }
+  }
+
+  int64_t inputBytes = rowElements * (int64_t)module::getDtypeSize(input);
+  int64_t outputBytes = rowElements * (int64_t)module::getDtypeSize(output);
+  return inputBytes % 64 == 0 && outputBytes % 64 == 0;
+}
+
+bool hasDynMultiCoreApi(Operation *op) {
+  auto cores = module::getCoreNum();
+  if (!module::isMultiCoreArch() || cores < 2 || cores >= 64) {
+    return false;
+  }
+  return isDynMultiCoreConv(op) || isDynMultiCoreFC(op) ||
+         isDynMultiCoreBatchMatMul(op) || isDynMultiCoreSoftmax(op) ||
+         isDynMultiCoreEW(op);
+}
+
 uint64_t dynamic_layer::get_core_mask() {
   if (module::isOpInGroup(op_)) {
     // layer group not use core mask
@@ -401,6 +538,11 @@ uint64_t dynamic_layer::get_core_mask() {
     int core_id =
         op_->getAttrOfType<IntegerAttr>(CodegenAttr::CORE_ID).getInt();
     return (1ULL << core_id);
+  }
+
+  if (auto dyn = op_->getAttrOfType<BoolAttr>("dyn_multicore");
+      dyn && dyn.getValue()) {
+    return (1ULL << module::getCoreNum()) - 1;
   }
 
   // default only execute in core 0

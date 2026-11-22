@@ -511,6 +511,8 @@ int64_t tpu::Conv2DOp::dyn_codegen_global_bm1684x(void *buffer) {
     return sizeof(conv_global_spec_t);
   conv_global_spec_t spec = {0};
   memset(&spec, 0, sizeof(spec));
+  auto dyn = getDynMulticoreAttr();
+  spec.using_multicore = dyn && dyn.getValue();
   auto attr = parseParam();
   auto &common = spec.common;
   common.input_c = attr.ic;

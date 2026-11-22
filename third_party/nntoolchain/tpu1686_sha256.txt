@@ -1,15 +1,15 @@
 === cv84x6 ===
-commit b4c0efc2290e2c50a686b6377d6dad373c861af5
-Author: yicong.luo <yicong.luo@sophgo.com>
-Date:   Wed Nov 25 12:38:13 2026 +0800
+commit bb521a40789508cd64b99710feb639f0bf8e9359
+Author: yubing.shen <yubing.shen@sophgo.com>
+Date:   Tue Nov 17 23:46:05 2026 +0800
 
-    fix(bm1684xe): add missing bandwidth and computility interfaces
+    feat: enable dynamic multicore operator dispatch
     
-      The previous masked_fill TIU broadcast optimization added these
-      interfaces to other platforms but missed BM1684XE. Complete the
-      port to resolve the missing symbols and enable path selection.
+    - Decode cooperative dynamic dispatch independently of the chip.
+    - Remove the backend capability marker; use matching compiler and firmware.
+    - Preserve existing barriers and platform-specific polling behavior.
     
-    Change-Id: I06b546b8de500b415803571db88377c6be3e61ed
+    Change-Id: I43bb26e763f57002b9e2e6eedc1b490ceaa16668
 === bm1684x ===
 commit 99fb6f9d2c6c920724782950ac71a95289ae5d33
 Author: junliang.liu <junliang.liu@sophgo.com>
@@ -39,38 +39,17 @@ Date:   Mon Sep 28 14:01:22 2026 +0800
     Change-Id: If039fefe0c0986700d1c04c9ca2290206bc4911a
     Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
 === bm1688 ===
-commit 966fe14486d1b03d375d5e3211f5b43d3207eeb5
-Author: yujia liu <yujia.liu@sophgo.com>
-Date:   Mon Oct 19 15:37:02 2026 +0800
+commit e11b79f4e81a88745bb90f60bca65eeda7a7cac4
+Author: yubing.shen <yubing.shen@sophgo.com>
+Date:   Tue Nov 17 23:46:05 2026 +0800
 
-    fix(bm1688/bm1684x2): fast not_perchannel path for requant and dequant
-    
-    MLIR-973: DINOv2 ViT-B/14 int8 is 2.69x slower than fp16 on bm1688
-    (141.96ms vs 52.75ms), while accuracy is unchanged.  bm1686 lacks the
-    not_perchannel fast path that bm1684x has, on both the requant and the
-    dequant side.  Without it the per-op cost is too high, so the layer
-    group partitioner folds the gelu chain into one over-large group and
-    splits it 17 ways: 99,270 TIU instructions.
-    
-    Add both fast paths, ported from bm1684x.  The fixed 16-bank buffer
-    layout fits bm1686 (128KB/16 banks) and bm1684x2 (256KB/16 banks); the
-    surrounding else-branch in nodechip_dequant.c/nodechip_requant.c also
-    serves sg2262 (64KB/8 banks) and others, so restrict the new path to
-    __bm1686__ and __bm1684x2__.  INT4/UINT4 stay on the generic path
-    because tpu_data_type_size() rejects them.
-    
-    Verified on bm1688: DINOv2 int8 141.96ms -> 34.01ms (0.64x of fp16),
-    TIU instructions 99,270 -> 19,350, model output bit-identical.  The
-    int4 cases of test_onnx (Conv2d/MatMul/MatMul2) pass.
-    
-    Verified on bm1684x2 (cv84x6): DINOv2 int8 48 -> 36 layer groups,
-    instruct 6,566,784 -> 1,690,368 bytes, profile commands 107,899 ->
-    28,327, cmodel output bit-identical.  s5 regression: 23/23 cmodel and
-    70/70 tvgen tests pass (EDA firmware build skipped locally: the riscv
-    toolchain is not installed).
-    
-    Change-Id: I973de9a4b21c3e5f60718293a4b5c6d7e8f90123
-    Co-Authored-By: Claude Code <noreply@anthropic.com>
+    feat: enable dynamic multicore operator dispatch
+
+    - Decode cooperative dynamic dispatch independently of the chip.
+    - Advertise support to the compiler through the backend library.
+    - Preserve existing barriers and platform-specific polling behavior.
+
+    Change-Id: I43bb26e763f57002b9e2e6eedc1b490ceaa16668
 === cv184x ===
 commit ff5882577116dcc04ea0a7e61315050513d88a7f
 Author: yubing.shen <yubing.shen@sophgo.com>
@@ -80,38 +59,17 @@ Date:   Wed Sep 16 15:09:47 2026 +0800
     
     Change-Id: I276ffe6a16e59b5633fc0d5623904ac64c874174
 === bm1688 ===
-commit 966fe14486d1b03d375d5e3211f5b43d3207eeb5
-Author: yujia liu <yujia.liu@sophgo.com>
-Date:   Mon Oct 19 15:37:02 2026 +0800
+commit e11b79f4e81a88745bb90f60bca65eeda7a7cac4
+Author: yubing.shen <yubing.shen@sophgo.com>
+Date:   Tue Nov 17 23:46:05 2026 +0800
 
-    fix(bm1688/bm1684x2): fast not_perchannel path for requant and dequant
-    
-    MLIR-973: DINOv2 ViT-B/14 int8 is 2.69x slower than fp16 on bm1688
-    (141.96ms vs 52.75ms), while accuracy is unchanged.  bm1686 lacks the
-    not_perchannel fast path that bm1684x has, on both the requant and the
-    dequant side.  Without it the per-op cost is too high, so the layer
-    group partitioner folds the gelu chain into one over-large group and
-    splits it 17 ways: 99,270 TIU instructions.
-    
-    Add both fast paths, ported from bm1684x.  The fixed 16-bank buffer
-    layout fits bm1686 (128KB/16 banks) and bm1684x2 (256KB/16 banks); the
-    surrounding else-branch in nodechip_dequant.c/nodechip_requant.c also
-    serves sg2262 (64KB/8 banks) and others, so restrict the new path to
-    __bm1686__ and __bm1684x2__.  INT4/UINT4 stay on the generic path
-    because tpu_data_type_size() rejects them.
-    
-    Verified on bm1688: DINOv2 int8 141.96ms -> 34.01ms (0.64x of fp16),
-    TIU instructions 99,270 -> 19,350, model output bit-identical.  The
-    int4 cases of test_onnx (Conv2d/MatMul/MatMul2) pass.
-    
-    Verified on bm1684x2 (cv84x6): DINOv2 int8 48 -> 36 layer groups,
-    instruct 6,566,784 -> 1,690,368 bytes, profile commands 107,899 ->
-    28,327, cmodel output bit-identical.  s5 regression: 23/23 cmodel and
-    70/70 tvgen tests pass (EDA firmware build skipped locally: the riscv
-    toolchain is not installed).
-    
-    Change-Id: I973de9a4b21c3e5f60718293a4b5c6d7e8f90123
-    Co-Authored-By: Claude Code <noreply@anthropic.com>
+    feat: enable dynamic multicore operator dispatch
+
+    - Decode cooperative dynamic dispatch independently of the chip.
+    - Advertise support to the compiler through the backend library.
+    - Preserve existing barriers and platform-specific polling behavior.
+
+    Change-Id: I43bb26e763f57002b9e2e6eedc1b490ceaa16668
 === bm1690 ===
 commit ff5882577116dcc04ea0a7e61315050513d88a7f
 Author: yubing.shen <yubing.shen@sophgo.com>
