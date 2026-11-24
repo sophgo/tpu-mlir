@@ -442,18 +442,23 @@ class Graph:
         assign_ops = ["Permute", "Reshape", "Tile", "Split", "Repeat", "Relu", \
                       "Unsqueeze", "Unsqueeze", "Expand", "Slice", "Copy", \
                       "LeakyRelu", "Abs", "Pad", "Rope", "Interp"]
-        for op in self.operators:
-            op_name = op.op_name.split('.')[1] in assign_ops
-            if op_name and len(op.outputs) == 1 and op.inputs[0].is_quantized:
-                input = op.inputs[0]
-                output = op.outputs[0]
-                output.quantization(scale=input.scale, zero_point=input.zero_point)
+        # rope shifts can change the value scale, so rope only inherits the input scale.
+        forward_only_ops = ["Rope"]
         for op in list(reversed(self.operators)):
-            op_name = op.op_name.split('.')[1] in assign_ops
-            if op_name and len(op.outputs) == 1 and op.outputs[0].is_quantized:
+            op_name = op.op_name.split('.')[1]
+            if op_name in assign_ops and op_name not in forward_only_ops and len(
+                    op.outputs) == 1 and op.outputs[0].is_quantized:
                 input = op.inputs[0]
                 output = op.outputs[0]
                 input.quantization(scale=output.scale, zero_point=output.zero_point)
+        for op in self.operators:
+            op_name = op.op_name.split('.')[1]
+            if op_name in assign_ops and len(op.outputs) == 1 and op.inputs[0].is_quantized:
+                input = op.inputs[0]
+                output = op.outputs[0]
+                if op_name in forward_only_ops and output.scale is not None:
+                    continue
+                output.quantization(scale=input.scale, zero_point=input.zero_point)
 
     def __repr__(self) -> str:
         s = "{name} (\n{modstr}\n)"
