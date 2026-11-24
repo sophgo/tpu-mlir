@@ -2493,6 +2493,8 @@ bool stripe_mine_idx_slice(LgInfo &lg_info, const shape_secs_t &shape_secs,
   if (lg_info.group_ops.size() == 1 && false == options.group_by_cores) {
     return true;
   }
+  if (lg_info.group_ins.empty())
+    return false;
   tensor_infos.clear();
 
   int64_t n, c, d, h, w;

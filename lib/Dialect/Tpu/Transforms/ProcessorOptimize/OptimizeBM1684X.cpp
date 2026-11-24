@@ -2487,6 +2487,286 @@ struct PermuteFuseAddSoftmax : public OpRewriterPatternEx<tpu::PermuteOp> {
   }
 };
 
+// Commute inverse 0213 permutes across a statically proven mask/Softmax
+// region. This is layout motion only: no MatMul layout or arithmetic changes.
+struct PermuteFuseBatchedMaskSoftmax
+    : public OpRewriterPatternEx<tpu::PermuteOp> {
+  PermuteFuseBatchedMaskSoftmax(mlir::MLIRContext *context, int benefit)
+      : OpRewriterPatternEx<tpu::PermuteOp>(
+            context, "PermuteFuseBatchedMaskSoftmax", benefit) {}
+
+  LogicalResult matchAndRewriteImpl(tpu::PermuteOp last,
+                                    PatternRewriter &rewriter) const override {
+    auto last_order = module::getI64Array(last.getOrder());
+    if (!last_order || last_order->size() != 4 || !last->hasOneUse() ||
+        last_order->at(0) != 0 || last_order->at(1) != 2 ||
+        last_order->at(2) != 1 || last_order->at(3) != 3 ||
+        !isa<tpu::MatMulOp>(*last->user_begin()))
+      return failure();
+
+    // Match Reshape -> Add(mask) -> Reshape -> [Cast] -> Softmax
+    // -> [Cast] -> Permute, backwards from the second permute.
+    Operation *cast_bottom = nullptr;
+    auto softmax = dyn_cast<tpu::SoftmaxOp>(last.getInput().getDefiningOp());
+    Operation *pre_softmax = softmax;
+    if (!softmax) {
+      cast_bottom = last.getInput().getDefiningOp();
+      if (!isa<tpu::CastOp>(cast_bottom))
+        return failure();
+      softmax =
+          dyn_cast<tpu::SoftmaxOp>(cast_bottom->getOperand(0).getDefiningOp());
+      if (!softmax)
+        return failure();
+      pre_softmax = softmax->getOperand(0).getDefiningOp();
+      if (!isa<tpu::CastOp>(pre_softmax))
+        return failure();
+    }
+    auto reshape_out =
+        dyn_cast<tpu::ReshapeOp>(pre_softmax->getOperand(0).getDefiningOp());
+    if (!reshape_out || !reshape_out->hasOneUse())
+      return failure();
+    auto add = dyn_cast<tpu::AddOp>(reshape_out.getOperand(0).getDefiningOp());
+    if (!add || !add->hasOneUse())
+      return failure();
+    auto reshape_in =
+        dyn_cast<tpu::ReshapeOp>(add.getOperand(0).getDefiningOp());
+    if (!reshape_in || !reshape_in->hasOneUse())
+      return failure();
+    auto first =
+        dyn_cast<tpu::PermuteOp>(reshape_in.getOperand(0).getDefiningOp());
+    if (!first || !first->hasOneUse() || !reshape_in.getOutput().hasOneUse() ||
+        !pre_softmax->hasOneUse() || !softmax->hasOneUse() ||
+        (cast_bottom && !cast_bottom->hasOneUse()))
+      return failure();
+    auto first_order = module::getI64Array(first.getOrder());
+    if (!first_order || *first_order != *last_order)
+      return failure();
+
+    auto input_shape = module::getShape(first.getInput()).vec();
+    auto permuted_shape = module::getShape(first.getOutput()).vec();
+    auto add_shape = module::getShape(add.getOutput()).vec();
+    auto mask_shape = module::getShape(add.getOperand(1)).vec();
+    if (input_shape.size() != 4 || permuted_shape.size() != 4 ||
+        add_shape.size() != 5 || permuted_shape[0] != input_shape[0] ||
+        permuted_shape[1] != input_shape[2] ||
+        permuted_shape[2] != input_shape[1] ||
+        permuted_shape[3] != input_shape[3])
+      return failure();
+    // The first reshape only splits the leading batch. The following three
+    // dimensions remain exactly the permuted H/M/N dimensions.
+    if (add_shape[0] * add_shape[1] != permuted_shape[0] ||
+        add_shape[2] != permuted_shape[1] ||
+        add_shape[3] != permuted_shape[2] ||
+        add_shape[4] != permuted_shape[3] ||
+        module::getShape(reshape_out.getOutput()).vec() != permuted_shape)
+      return failure();
+    std::vector<int64_t> new_add_shape = {
+        add_shape[0], add_shape[1], add_shape[3], add_shape[2], add_shape[4]};
+    std::vector<int64_t> new_mask_shape;
+    if (mask_shape.size() > add_shape.size() ||
+        !isa<top::WeightOp>(add.getOperand(1).getDefiningOp()))
+      return failure();
+    size_t offset = add_shape.size() - mask_shape.size();
+    for (size_t i = 0; i < mask_shape.size(); ++i)
+      if (mask_shape[i] != 1 && mask_shape[i] != add_shape[offset + i])
+        return failure();
+    std::vector<int64_t> expanded(add_shape.size(), 1);
+    std::copy(mask_shape.begin(), mask_shape.end(), expanded.begin() + offset);
+    if (expanded[2] != 1)
+      return failure();
+    new_mask_shape = {expanded[0], expanded[1], expanded[3], expanded[2],
+                      expanded[4]};
+    for (size_t i = 0; i < expanded.size(); ++i)
+      if (new_mask_shape[i] != 1 && new_mask_shape[i] != new_add_shape[i])
+        return failure();
+    int64_t axis = softmax.getAxis();
+    if (axis < 0)
+      axis += permuted_shape.size();
+    if (axis < 0 || axis >= 4 || last_order->at(axis) != axis)
+      return failure();
+
+    // Preserve every quantized element type and change only shapes/dataflow.
+    module::setShape(reshape_in.getOutput(), new_add_shape);
+    module::setShape(add.getOutput(), new_add_shape);
+    module::setShape(reshape_out.getOutput(), input_shape);
+    if (pre_softmax != softmax)
+      module::setShape(pre_softmax->getResult(0), input_shape);
+    module::setShape(softmax.getOutput(), input_shape);
+    if (cast_bottom)
+      module::setShape(cast_bottom->getResult(0), input_shape);
+    reshape_in.setOperand(0, first.getInput());
+    rewriter.setInsertionPoint(add);
+    auto mask_reshape = rewriter.create<tpu::ReshapeOp>(
+        NameLoc::get(rewriter.getStringAttr(
+            module::getName(add.getOperand(1)).str() + "_batched_layout")),
+        module::getTypeLike(add.getOperand(1), new_mask_shape),
+        ValueRange{add.getOperand(1)});
+    add.setOperand(1, mask_reshape.getOutput());
+    last.replaceAllUsesWith(last.getInput());
+    rewriter.eraseOp(last);
+    rewriter.eraseOp(first);
+    return success();
+  }
+};
+
+// CV84X6: merge the 5D rel-pos bias Add into 4D (replicating the bias along
+// the batch dim) so it passes LocalGenSupport and joins the layer group.
+struct MergeBiasAdd5dTo4d : public OpRewriterPatternEx<tpu::AddOp> {
+  MergeBiasAdd5dTo4d(mlir::MLIRContext *context, int benefit)
+      : OpRewriterPatternEx<tpu::AddOp>(context, "MergeBiasAdd5dTo4d",
+                                        benefit) {}
+
+  LogicalResult matchAndRewriteImpl(tpu::AddOp add,
+                                    PatternRewriter &rewriter) const override {
+    if (!module::isCV84X6() || add->getNumOperands() != 2 || !add->hasOneUse())
+      return failure();
+    auto out_shape = module::getShape(add.getOutput()).vec();
+    if (out_shape.size() != 5)
+      return failure();
+    // Only rewrite an Add the layer group currently rejects; this also keeps
+    // the pattern inert until PermuteFuseBatchedMaskSoftmax has relabeled it.
+    if (succeeded(
+            cast<LocalGenInterface>(add.getOperation()).LocalGenSupport()))
+      return failure();
+
+    // Split the operands into the full-shape activation and the broadcast bias.
+    Value act, bias;
+    for (int i = 0; i < 2; ++i) {
+      if (module::getShape(add->getOperand(i)).vec() == out_shape)
+        act = add->getOperand(i);
+      else
+        bias = add->getOperand(i);
+    }
+    if (!act || !bias)
+      return failure();
+
+    // Activation must be a single-use 4D -> 5D view Reshape whose 4D shape is
+    // exactly the merged layout.
+    auto act_reshape = act.getDefiningOp<tpu::ReshapeOp>();
+    if (!act_reshape || !act.hasOneUse())
+      return failure();
+    auto frame_shape = module::getShape(act_reshape.getInput()).vec();
+    int64_t N = out_shape[0], W = out_shape[1], Q = out_shape[2],
+            S = out_shape[3], K = out_shape[4];
+    if (frame_shape != std::vector<int64_t>{N * W, Q, S, K})
+      return failure();
+
+    // Bias is (optionally through a view Reshape) a Weight broadcast on the
+    // batch and S dims only.
+    Value weight = bias;
+    tpu::ReshapeOp bias_reshape;
+    if (auto r = bias.getDefiningOp<tpu::ReshapeOp>()) {
+      if (!r->hasOneUse())
+        return failure();
+      bias_reshape = r;
+      weight = r.getInput();
+    }
+    auto wop = dyn_cast_or_null<top::WeightOp>(weight.getDefiningOp());
+    if (!wop)
+      return failure();
+    auto bias_shape = module::getShape(bias).vec();
+    if (bias_shape.size() != 5 || bias_shape[0] != 1 || bias_shape[1] != W ||
+        bias_shape[2] != Q || bias_shape[3] != 1 || bias_shape[4] != K)
+      return failure();
+    auto stype = module::getStorageType(weight);
+    if (!stype.isInteger(8))
+      return failure();
+    auto out_reshape = dyn_cast<tpu::ReshapeOp>(*add->user_begin());
+    if (!out_reshape || module::getShape(out_reshape.getOutput()).vec() !=
+                            std::vector<int64_t>{N * W, Q, S, K})
+      return failure();
+
+    // Replicate the per-window bias block N times along the new leading dim.
+    auto data = wop.read<int8_t>();
+    int64_t block = data->size();
+    std::vector<int8_t> repeated(block * N);
+    for (int64_t n = 0; n < N; ++n)
+      std::copy(data->begin(), data->end(), repeated.begin() + n * block);
+    auto new_bias_type =
+        RankedTensorType::get(std::vector<int64_t>{N * W, Q, 1, K}, stype);
+
+    rewriter.setInsertionPoint(add);
+    auto new_bias = top::WeightOp::create<int8_t>(wop.getOperation(), "bias4d",
+                                                  repeated, new_bias_type);
+
+    // Rewire the Add to the merged 4D form and the direct 4D activation.
+    int act_idx = (add->getOperand(0) == act) ? 0 : 1;
+    add->setOperand(act_idx, act_reshape.getInput());
+    add->setOperand(1 - act_idx, new_bias);
+    module::setShape(add.getOutput(), {N * W, Q, S, K});
+
+    // Drop the now-identity output view Reshape, then the two input views.
+    out_reshape.getOutput().replaceAllUsesWith(add.getOutput());
+    rewriter.eraseOp(out_reshape);
+    rewriter.eraseOp(act_reshape);
+    if (bias_reshape)
+      rewriter.eraseOp(bias_reshape);
+    if (wop->use_empty())
+      rewriter.eraseOp(wop);
+    return success();
+  }
+};
+
+// CV84X6: hoist a quantizing Cast above a pure-view Reshape (they commute)
+// so the Cast joins the producer layer group and stores int8 instead of f16.
+struct HoistCastBeforeViewReshape : public OpRewriterPatternEx<tpu::CastOp> {
+  HoistCastBeforeViewReshape(mlir::MLIRContext *context, int benefit)
+      : OpRewriterPatternEx<tpu::CastOp>(context, "HoistCastBeforeViewReshape",
+                                         benefit) {}
+
+  LogicalResult matchAndRewriteImpl(tpu::CastOp op,
+                                    PatternRewriter &rewriter) const override {
+    if (!module::isCV84X6() || !op.getWithScale())
+      return failure();
+    // Restrict to the quantizing f16 -> int8 Cast; float <-> float casts and
+    // int8 -> f16 dequantization stay untouched.
+    if (!module::getStorageType(op.getInput()).isF16() ||
+        !module::getStorageType(op.getOutput()).isInteger(8) ||
+        !module::isUniformQuantized(op.getOutput()))
+      return failure();
+
+    auto rs = op.getInput().getDefiningOp<tpu::ReshapeOp>();
+    if (!rs || !op.getInput().hasOneUse() || !rs->hasOneUse())
+      return failure();
+    // Pure view only: no scratch buffer, same element count, rank increases.
+    auto buffer = rs.getBuffer();
+    if (buffer && !isa<top::NoneOp>(buffer.getDefiningOp()))
+      return failure();
+    auto rs_in = rs.getInput();
+    auto in_shape = module::getShape(rs_in);
+    auto view_shape = module::getShape(rs.getOutput());
+    if (in_shape.size() >= view_shape.size())
+      return failure();
+    if (module::getNumElements(rs_in) != module::getNumElements(rs.getOutput()))
+      return failure();
+    // Skip when a consumer could absorb this Cast into its own group:
+    // hoisting would strand the Cast behind the view and make it global.
+    for (auto user : op.getOutput().getUsers()) {
+      auto lg_user = dyn_cast<LocalGenInterface>(user);
+      if (lg_user && mlir::succeeded(lg_user.LocalGenSupport()))
+        return failure();
+    }
+
+    auto cast_out_type = op.getOutput().getType().cast<RankedTensorType>();
+    auto new_cast_type = RankedTensorType::get(
+        in_shape, cast_out_type.getElementType(), cast_out_type.getEncoding());
+    rewriter.setInsertionPoint(op);
+    auto new_cast = rewriter.create<tpu::CastOp>(op.getLoc(), new_cast_type,
+                                                 ValueRange{rs_in});
+    for (auto &attr : op->getAttrs())
+      new_cast->setAttr(attr.getName(), attr.getValue());
+    // The created pair would otherwise duplicate the old NameLocs.
+    module::setLocSuffix(new_cast, "hoist");
+    auto new_view = rewriter.create<tpu::ReshapeOp>(
+        rs.getLoc(), cast_out_type, ValueRange{new_cast.getOutput()});
+    for (auto &attr : rs->getAttrs())
+      new_view->setAttr(attr.getName(), attr.getValue());
+    rewriter.replaceOp(op, new_view.getOutput());
+    rewriter.eraseOp(rs);
+    return success();
+  }
+};
+
 // permute + (mulconst) + add + cast + softmax + cast + slice + permute
 // -> add + cast + softmax + cast + slice
 struct PermuteFuseAddSoftmaxSlice : public OpRewriterPatternEx<tpu::ReshapeOp> {
@@ -7972,6 +8252,9 @@ void populateOptimizeBM1684XPatterns(RewritePatternSet *patterns,
                 MaskedFillPermuteMove,
                 PermuteFuse,
                 PermuteFuse2,
+                PermuteFuseBatchedMaskSoftmax,
+                MergeBiasAdd5dTo4d,
+                HoistCastBeforeViewReshape,
                 PermuteFuseAddSoftmax,
                 PermuteFuseAddSoftmaxSlice,
                 patterns::FuseRepeatPattern<tpu::ReshapeOp>,
