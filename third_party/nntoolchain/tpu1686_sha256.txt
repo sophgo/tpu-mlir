@@ -1,22 +1,15 @@
 === cv84x6 ===
-commit 279e738548993f6b73c962f951c5fd184f19bdcc
-Author: jincan.qi <jincan.qi@sophgo.com>
-Date:   Thu Nov 19 19:18:04 2026 +0800
+commit b4c0efc2290e2c50a686b6377d6dad373c861af5
+Author: yicong.luo <yicong.luo@sophgo.com>
+Date:   Wed Nov 25 12:38:13 2026 +0800
 
-    perf: overlap store and prefetch next R in cv84x6 matmul_lut
+    fix(bm1684xe): add missing bandwidth and computility interfaces
     
-    - Issue the output store inside the parallel region, ahead of the loads.
-      The TIU descriptor created afterwards inherits the gdma_cmd_id snapshot
-      taken at tpu_parallel_start(), so a store issued after that point
-      serializes in front of the TIU. Keeping it ahead of the loads preserves
-      the original write-burst-then-read-burst DMA order.
-    - Prefetch the next R chunk in 16 pieces, one per stage, interleaved with
-      the activation loads of the last stages of the current chunk. A whole
-      1.6MB chunk issued at the boundary blocks the in-order DMA queue and
-      starves the TIU.
-    - Scope both changes to cv84x6 until the other chips are regression-tested.
+      The previous masked_fill TIU broadcast optimization added these
+      interfaces to other platforms but missed BM1684XE. Complete the
+      port to resolve the missing symbols and enable path selection.
     
-    Change-Id: I11e2993d5b14068d0c41f56a537f0a47c56b81f6
+    Change-Id: I06b546b8de500b415803571db88377c6be3e61ed
 === bm1684x ===
 commit 99fb6f9d2c6c920724782950ac71a95289ae5d33
 Author: junliang.liu <junliang.liu@sophgo.com>
