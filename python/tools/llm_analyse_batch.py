@@ -124,6 +124,8 @@ def recompute_metrics(path: str) -> Optional[dict]:
         bw = params["Chip Bandwidth"]
     except KeyError:
         return None
+    c2c_bw = params.get("C2C Bandwidth", 0.0)
+    c2c_bw_util = params.get("C2C BW Util", 0.8)
 
     def tops(ctype):
         if ctype == "fp8":
@@ -149,6 +151,10 @@ def recompute_metrics(path: str) -> Optional[dict]:
             if opn is None or not isinstance(gops, (int, float)):
                 continue
             io_mb = io_mb if isinstance(io_mb, (int, float)) else 0.0
+            if opn == "C2CAllReduce":
+                if c2c_bw and c2c_bw_util:
+                    mod_us += io_mb / (c2c_bw * c2c_bw_util) * 1000
+                continue
             t = tops(_ctype(opn))
             c_us = gops / (t * uarch) * 1000 if t else 0.0
             m_us = io_mb / (bw * bwutil) * 1000 if bw else 0.0
@@ -211,6 +217,12 @@ def build_analyse_cmd(args, seq: int, mil: int, run_out_dir: str) -> str:
         parts += ["--max_pixels", args.max_pixels]
     if mil > 0:
         parts += ["--max_input_length", str(mil)]
+    if getattr(args, "num_device", 1) > 1:
+        parts += ["--num_device", str(args.num_device)]
+    if getattr(args, "c2c_bandwidth", None) is not None:
+        parts += ["--c2c_bandwidth", str(args.c2c_bandwidth)]
+    if getattr(args, "c2c_bw_util", None) is not None:
+        parts += ["--c2c_bw_util", str(args.c2c_bw_util)]
     return parts
 
 
@@ -471,6 +483,18 @@ def main():
                         type=str,
                         default="",
                         help='max input pixels for vision models')
+    parser.add_argument('--num_device',
+                        type=int,
+                        default=1,
+                        help='number of devices for TP (default 1); >1 enables C2C costing')
+    parser.add_argument('--c2c_bandwidth',
+                        type=float,
+                        default=None,
+                        help='inter-chip C2C (PCIe) one-way bandwidth in GB/s (default 13.6)')
+    parser.add_argument('--c2c_bw_util',
+                        type=float,
+                        default=None,
+                        help='C2C bandwidth utilization (default 0.8)')
     parser.add_argument('-o',
                         '--out_dir',
                         required=True,
@@ -633,6 +657,11 @@ def main():
           f"fp16={args.tops}T int8={eff_int8}T fp8={eff_fp8}T vec={eff_vec}T")
     print(f"  bandwidth={args.bandwidth}GB/s  uarch={eff_uarch}  "
           f"bw_util={eff_bwutil}  parallelism={eff_par}")
+    if getattr(args, "num_device", 1) > 1:
+        eff_c2c = args.c2c_bandwidth if args.c2c_bandwidth is not None else 13.6
+        eff_c2c_util = args.c2c_bw_util if args.c2c_bw_util is not None else 0.8
+        print(f"  num_device={args.num_device}  c2c_bw={eff_c2c}GB/s (one-way)  "
+              f"c2c_bw_util={eff_c2c_util}")
     print(bar)
     if rows:
 

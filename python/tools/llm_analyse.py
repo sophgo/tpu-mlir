@@ -27,13 +27,27 @@ own storage size — no external dtype substitution is needed.
 Transformer blocks (block_0..N, block_cache_0..N) are grouped; the first
 block is analyzed as representative and multiplied by the block count.
 
+Multi-chip (tensor-parallel) models lower each block to one MLIR per device
+(``block_0_dev0_<chip>_<quant>_tpu.mlir``, ``block_0_dev1_...``, ...). Ranks run
+in parallel, so only rank 0's MLIR is analysed (per-chip GOPs / I/O), and the
+``tpu.C2CAllReduce`` ops are costed separately against the PCIe/C2C link
+bandwidth instead of the local memory bandwidth.
+
 Directory structure expected:
     <model_dir>/<module_name>/<module_name>_<chip>_<quant>_tpu.mlir
     e.g. .../block_0/block_0_bm1684x_w4bf16_tpu.mlir
+    (TP: .../block_0/block_0_dev0_cv84x6_w4f16_tpu.mlir)
 
 Usage:
     python llm_analyse.py -m <model> -c bm1684x -s 2048 -t 16 -b 64 -o <out_dir>
     # -t: FP16 TOPS; INT8/FP8 TOPS default to 2*t
+
+    # Analyse an already-compiled model directory (skip llm_convert):
+    python llm_analyse.py -m <model> -c cv84x6 -s 512 -t 16 -b 64 \
+        --mlir_dir <model_dir> -o <out_dir>
+
+    # Tensor-parallel (2 chips over PCIe X8, 13.6 GB/s one-way):
+    python llm_analyse.py ... --num_device 2 --c2c_bandwidth 13.6
 """
 
 import os
@@ -93,10 +107,16 @@ def _find_tpu_mlir(sub_dir: str, entry: str, chip: str) -> Optional[str]:
     ``block_0_bm1684x_w4bf16_tpu.mlir``). The ``{quant}`` part differs per
     module (blocks use the LLM quant like ``w4bf16``; vit/embedding/lm_head are
     usually ``bf16``/``f16``), so we glob on ``{entry}_{chip}_*_tpu.mlir``.
-    Returns ``None`` if not found.
+
+    Tensor-parallel blocks additionally carry a per-device suffix
+    (``{entry}_dev{rank}_{chip}_{quant}_tpu.mlir``). Rank 0 is preferred because
+    all ranks execute in parallel with the same per-chip cost; a single-device
+    module (embedding / lm_head / vit stay single-device under TP) falls back to
+    the plain pattern. Returns ``None`` if neither is found.
     """
-    pattern = f"{entry}_{chip}_*_tpu.mlir"
-    matches = glob.glob(os.path.join(sub_dir, pattern))
+    matches = sorted(glob.glob(os.path.join(sub_dir, f"{entry}_dev0_{chip}_*_tpu.mlir")))
+    if len(matches) == 0:
+        matches = sorted(glob.glob(os.path.join(sub_dir, f"{entry}_{chip}_*_tpu.mlir")))
     if len(matches) == 0:
         return None
     path = matches[0]
@@ -186,7 +206,10 @@ def _compute_type(base_opn: str, int8: bool = False) -> str:
     return COMPUTE_VECTOR
 
 
-def analyse_module(filepath: str, int8_compute: bool = False):
+def analyse_module(filepath: str,
+                   int8_compute: bool = False,
+                   c2c_bandwidth_gbps: float = 13.6,
+                   c2c_bw_util: float = 0.8):
     """Parse and analyse a single TPU-lowered MLIR file.
 
     The module must be in the ``TPU_LOWERED`` state (validated up front) and
@@ -196,19 +219,28 @@ def analyse_module(filepath: str, int8_compute: bool = False):
     ``int8_compute`` selects the INT8 compute bucket for key ops (used for a
     full W8A8 int8 ViT module); weight-only w8/w4 still computes in FP16.
 
-    Returns (rows_data, totals) where totals has keys: flops, read, write, io.
+    ``tpu.C2CAllReduce`` (tensor parallel) is a communication op.
+
+    Returns (rows_data, totals) where totals has keys: flops, read, write, io,
+    comm.
     """
     require_tpu_lowered(filepath)
     ops, _, ssa_op_map = parse_mlir_file(filepath)
     compute_ops = [op for op in ops if op.op_type not in SKIP_OPS]
 
     rows_data = []
-    total_flops = total_read = total_write = 0
+    total_flops = total_read = total_write = total_comm = 0
 
     for op in compute_ops:
         base_opn = op.op_type.split(".")[-1]
         flops = calc_flops(op)
         rb, wb = calc_data_volume(op, ssa_op_map=ssa_op_map)
+        comm_us = 0.0
+        if base_opn == "C2CAllReduce":
+            payload = op.output_types[0].size_bytes if op.output_types else 0
+            rb, wb = payload, 0
+            if c2c_bandwidth_gbps > 0 and c2c_bw_util > 0:
+                comm_us = payload / (c2c_bandwidth_gbps * 1e9) * 1e6 / c2c_bw_util
         inp_shapes = ", ".join(t.shape_str() if t else "none" for t in op.input_types)
         out_shapes = ", ".join(t.shape_str() if t else "none" for t in op.output_types)
         rows_data.append(
@@ -221,17 +253,20 @@ def analyse_module(filepath: str, int8_compute: bool = False):
                 rb=rb,
                 wb=wb,
                 total_io=rb + wb,
+                comm_us=comm_us,
                 is_key=base_opn in KEY_OPS,
                 compute_type=_compute_type(base_opn, int8=int8_compute),
             ))
         total_flops += flops
         total_read += rb
         total_write += wb
+        total_comm += comm_us
 
     totals = dict(flops=total_flops,
                   read=total_read,
                   write=total_write,
-                  io=total_read + total_write)
+                  io=total_read + total_write,
+                  comm=total_comm)
     return rows_data, totals
 
 
@@ -255,11 +290,16 @@ def export_llm_excel(modules_data,
                      seq_length=0,
                      max_pixels="",
                      cmdline="",
-                     vit_quantize="auto"):
+                     vit_quantize="auto",
+                     c2c_bandwidth=13.6,
+                     c2c_bw_util=0.8,
+                     num_device=1):
     """Create combined LLM analysis Excel workbook.
 
     modules_data: list of (name, count, rows_data, totals)
     model_config: dict of LLM architecture info from AutoConfig
+    c2c_bandwidth / c2c_bw_util: inter-chip C2C (PCIe) one-way bandwidth and
+        its utilization, used to cost ``tpu.C2CAllReduce`` rows.
     """
     try:
         from openpyxl import Workbook
@@ -427,6 +467,11 @@ def export_llm_excel(modules_data,
         ("CPU Call", 100, "us", "#,##0"),
         ("Preprocess Time", 0.1, "s", "#,##0.000"),
     ]
+    has_comm = any(d.get("opn") == "C2CAllReduce" for _, _, rows, _ in modules_data for d in rows)
+    if has_comm or num_device > 1:
+        params.insert(5, ("C2C BW Util", c2c_bw_util, "", "0%"))
+        params.insert(5, ("C2C Bandwidth", c2c_bandwidth, "GB/s (one-way)", "#,##0.##"))
+        params.insert(5, ("Num Devices", num_device, "", "0"))
     PARAM_START = HW_HDR + 1
     for i, (label, val, unit, fmt) in enumerate(params):
         r = PARAM_START + i
@@ -464,6 +509,8 @@ def export_llm_excel(modules_data,
     SER_REF = f"Overview!$B${_param_row('Serialism')}"
     CPU_CALL_REF = f"Overview!$B${_param_row('CPU Call')}"
     PREPROCESS_TIME_REF = f"Overview!$B${_param_row('Preprocess Time')}"
+    C2C_BW_REF = f"Overview!$B${_param_row('C2C Bandwidth')}" if has_comm or num_device > 1 else ""
+    C2C_BU_REF = f"Overview!$B${_param_row('C2C BW Util')}" if has_comm or num_device > 1 else ""
 
     def _tops_ref_for_op(d):
         ctype = d.get("compute_type", COMPUTE_VECTOR)
@@ -576,6 +623,7 @@ def export_llm_excel(modules_data,
                 elif c in (5, 6, 7):
                     cell.number_format = "#,##0.000"
 
+            is_comm = d["opn"] == "C2CAllReduce"
             tops_ref = _tops_ref_for_op(d)
             # H: Compute(us) - from GOPs column D
             cell_h = ws.cell(row=r, column=8)
@@ -584,13 +632,19 @@ def export_llm_excel(modules_data,
             cell_h.border = thin
             # I: Memory(us) - from I/O column G
             cell_i = ws.cell(row=r, column=9)
-            cell_i.value = _memory_formula(f"G{r}")
+            if is_comm:
+                cell_i.value = (f"=IF(OR({C2C_BW_REF}=0,{C2C_BU_REF}=0),0,"
+                                f"E{r}/({C2C_BW_REF}*{C2C_BU_REF})*1000)")
+            else:
+                cell_i.value = _memory_formula(f"G{r}")
             cell_i.number_format = "#,##0.000"
             cell_i.border = thin
             # J: Est.Time = MAX(H,I)+SER*MIN(H,I), with special OP ratio
             cell_j = ws.cell(row=r, column=10)
             base_time = f"MAX(H{r},I{r})+{SER_REF}*MIN(H{r},I{r})"
-            if d["opn"] == "FAttention":
+            if is_comm:
+                cell_j.value = f"=I{r}"
+            elif d["opn"] == "FAttention":
                 fa_ref = FATTENTION_DECODE_RATIO_REF if is_decode_mod else FATTENTION_RATIO_REF
                 cell_j.value = f"=({base_time})*{fa_ref}"
             elif d["opn"] == "Gather":
@@ -608,7 +662,11 @@ def export_llm_excel(modules_data,
             cell_j.number_format = "#,##0.000"
             cell_j.border = thin
             # K: Bottleneck
-            cell_k = ws.cell(row=r, column=11, value=f'=IF(H{r}>=I{r},"Compute","Memory")')
+            cell_k = ws.cell(row=r, column=11)
+            if is_comm:
+                cell_k.value = "C2C"
+            else:
+                cell_k.value = f'=IF(H{r}>=I{r},"Compute","Memory")'
             cell_k.border = thin
             cell_k.alignment = center
             # L: Name
@@ -634,8 +692,15 @@ def export_llm_excel(modules_data,
                                      fill=PatternFill(start_color="FFC7CE",
                                                       end_color="FFC7CE",
                                                       fill_type="solid"))
+            c2c_rule = CellIsRule(operator="equal",
+                                  formula=['"C2C"'],
+                                  font=Font(bold=True, color="7030A0"),
+                                  fill=PatternFill(start_color="E4DFEC",
+                                                   end_color="E4DFEC",
+                                                   fill_type="solid"))
             ws.conditional_formatting.add(rng, compute_rule)
             ws.conditional_formatting.add(rng, memory_rule)
+            ws.conditional_formatting.add(rng, c2c_rule)
 
         # Summary row
         sr = len(rows_data) + 3
@@ -808,6 +873,10 @@ def export_llm_excel(modules_data,
         "Key operators: Fp8MatMul uses FP8 TOPS; others (incl. w4/w8 A16MatMul) use FP16 TOPS; non-key ops use vector TOPS.",
         "ViT quantize: int8 = full W8A8 (INT8 compute); without a calibration table the activation scale is approximate. ViT has no weight-only w8a16 mode.",
     ]
+    if has_comm or num_device > 1:
+        notes += [
+            "TP (multi-chip): ranks run in parallel, so only rank 0's *_dev0_*_tpu.mlir is analysed; GOPs / I/O are per-chip.",
+        ]
     for i, txt in enumerate(notes, 1):
         ws0.merge_cells(start_row=info_banner + i,
                         start_column=1,
@@ -876,6 +945,18 @@ def main():
     parser.add_argument('--vit_calibration_table', type=str, default=None,
                         help='calibration table for full W8A8 int8 ViT; recommended for an '
                              'accurate estimate (otherwise default/uncalibrated scales are used)')
+    parser.add_argument('--mlir_dir', type=str, default=None,
+                        help='Analyse an already-compiled model directory (contains '
+                             'block_0/ block_cache_0/ ... with *_tpu.mlir) instead of '
+                             'running llm_convert.')
+    parser.add_argument('--num_device', type=int, default=1,
+                        help='number of devices for TP (default 1). >1 makes discovery prefer '
+                             'rank-0 *_dev0_*_tpu.mlir and surfaces the C2C parameters.')
+    parser.add_argument('--c2c_bandwidth', type=float, default=13.6,
+                        help='inter-chip C2C (PCIe) one-way bandwidth in GB/s for C2CAllReduce '
+                             'costing (default: 13.6 = PCIe X8)')
+    parser.add_argument('--c2c_bw_util', type=float, default=0.8,
+                        help='C2C bandwidth utilization ratio (default: 0.8)')
     parser.add_argument("-o", "--out_dir", required=True,
                         help="Output directory path (default: <out_dir>/<out_dir>_analysis.xlsx)")
     args = parser.parse_args()
@@ -904,37 +985,46 @@ def main():
         max_pixels = "672,896"
     else:
         max_pixels = "768,768"
-    cmds = [
-        "llm_convert.py", f"-m {args.model_path}", f"-s {args.seq_length}", f"-q {args.quantize}",
-        f"-c {args.chip}", f"--out_dir {args.out_dir}", "--only_mlir", "--debug",
-        f"--max_pixels {max_pixels}"
-    ]
-    if args.max_input_length > 0:
-        cmds.append(f"--max_input_length {args.max_input_length}")
-    if args.vit_quantize != 'auto':
-        cmds.append(f"--vit_quantize {args.vit_quantize}")
-    if args.vit_calibration_table:
-        cmds.append(f"--vit_calibration_table {args.vit_calibration_table}")
-    print("\nRunning LLM conversion to generate MLIR files...")
-    cmd = " ".join(cmds)
-    print(f"Command: {cmd}")
-    mlir_dir = os.path.join(args.out_dir, "tmp_mlir_analyse")
-    try:
-        subprocess.check_call(cmd, shell=True)
-    except subprocess.CalledProcessError as e:
-        # Codegen (bmodel) may fail for some quant modes (e.g. Fp8MatMul on a
-        # chip whose backend lacks codegen), but the *_tpu.mlir files needed
-        # for analysis are produced earlier in the pipeline. Proceed if they
-        # exist; only bail out when there is nothing to analyse.
-        if glob.glob(os.path.join(mlir_dir, "*", f"*_{args.chip}_*_tpu.mlir")):
-            print(
-                f"Warning: LLM conversion exited with {e.returncode} (likely bmodel "
-                f"codegen failure), but *_tpu.mlir files are present - proceeding "
-                f"with analysis.",
-                file=sys.stderr)
-        else:
-            print(f"Error during LLM conversion: {e}", file=sys.stderr)
-            sys.exit(1)
+    if args.mlir_dir:
+        # Analyse an already-compiled model directory (e.g. a TP / multi-chip
+        # output produced with llm_convert.py --num_device N) without rerunning
+        # the conversion.
+        mlir_dir = os.path.abspath(args.mlir_dir)
+        print(f"Using pre-compiled MLIR directory: {mlir_dir}")
+    else:
+        cmds = [
+            "llm_convert.py", f"-m {args.model_path}", f"-s {args.seq_length}",
+            f"-q {args.quantize}", f"-c {args.chip}", f"--out_dir {args.out_dir}", "--only_mlir",
+            "--debug", f"--max_pixels {max_pixels}"
+        ]
+        if args.max_input_length > 0:
+            cmds.append(f"--max_input_length {args.max_input_length}")
+        if args.num_device > 1:
+            cmds.append(f"--num_device {args.num_device}")
+        if args.vit_quantize != 'auto':
+            cmds.append(f"--vit_quantize {args.vit_quantize}")
+        if args.vit_calibration_table:
+            cmds.append(f"--vit_calibration_table {args.vit_calibration_table}")
+        print("\nRunning LLM conversion to generate MLIR files...")
+        cmd = " ".join(cmds)
+        print(f"Command: {cmd}")
+        mlir_dir = os.path.join(args.out_dir, "tmp_mlir_analyse")
+        try:
+            subprocess.check_call(cmd, shell=True)
+        except subprocess.CalledProcessError as e:
+            # Codegen (bmodel) may fail for some quant modes (e.g. Fp8MatMul on a
+            # chip whose backend lacks codegen), but the *_tpu.mlir files needed
+            # for analysis are produced earlier in the pipeline. Proceed if they
+            # exist; only bail out when there is nothing to analyse.
+            if glob.glob(os.path.join(mlir_dir, "*", f"*_{args.chip}_*_tpu.mlir")):
+                print(
+                    f"Warning: LLM conversion exited with {e.returncode} (likely bmodel "
+                    f"codegen failure), but *_tpu.mlir files are present - proceeding "
+                    f"with analysis.",
+                    file=sys.stderr)
+            else:
+                print(f"Error during LLM conversion: {e}", file=sys.stderr)
+                sys.exit(1)
 
     model_type = getattr(llm_config, "model_type", "")
     # Extract model config info
@@ -975,7 +1065,10 @@ def main():
         # Full W8A8 int8 ViT computes MatMul/Conv in INT8; weight-only w8/w4
         # still computes in FP16, so only the int8 mode overrides the bucket.
         int8_compute = vit_int8 and name == "vit"
-        rows_data, totals = analyse_module(path, int8_compute=int8_compute)
+        rows_data, totals = analyse_module(path,
+                                           int8_compute=int8_compute,
+                                           c2c_bandwidth_gbps=args.c2c_bandwidth,
+                                           c2c_bw_util=args.c2c_bw_util)
         modules_data.append((name, count, rows_data, totals))
 
     # Step 3: Export Excel
@@ -986,7 +1079,7 @@ def main():
     export_llm_excel(modules_data, fp16_tops, args.bandwidth, args.out_dir, args.model_path,
                      int8_tops, fp8_tops, args.vector_tops, args.uarch_rate, args.bw_util,
                      args.parallelism, model_config, args.seq_length, max_pixels, cmdline,
-                     args.vit_quantize)
+                     args.vit_quantize, args.c2c_bandwidth, args.c2c_bw_util, args.num_device)
 
 
 if __name__ == "__main__":
