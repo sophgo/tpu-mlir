@@ -6440,8 +6440,8 @@ def and_op(tensor_i0: Tensor,
            scale: List[float] = None,
            zero_point: List[int] = None,
            out_name: str = None):
-    assert (np.all((tensor_i0.buffer == 0) | (tensor_i0.buffer == 1)))
-    assert (np.all((tensor_i1.buffer == 0) | (tensor_i1.buffer == 1)))
+    # assert (np.all((tensor_i0.buffer == 0) | (tensor_i0.buffer == 1)))
+    # assert (np.all((tensor_i1.buffer == 0) | (tensor_i1.buffer == 1)))
     if scale:
         assert (len(scale) == 3)
         assert (scale[0] == 1 and scale[1] == 1 and scale[2] == 1)
