@@ -302,6 +302,12 @@ findHeavySiblingFrontier(Operation *nextOp,
   return nullptr;
 }
 
+// Layout ops do no compute; deferring one only extends the live range.
+static bool isLayoutOnlyOp(Operation *op) {
+  return isa<top::ReshapeOp, top::PermuteOp, tpu::ReshapeOp, tpu::PermuteOp>(
+      op);
+}
+
 class BaseStragegy {
 public:
   virtual ~BaseStragegy() = default;
@@ -332,7 +338,8 @@ public:
       nextOp = *(prevOp->user_begin());
       if (isReadyToSchedule(nextOp, unScheduledOps) &&
           isLgSupport(nextOp) == flag_sort_local_ops) {
-        if (!heavyTopoSortDisabled() && hasLiveHeavy(unScheduledOps)) {
+        if (!heavyTopoSortDisabled() && hasLiveHeavy(unScheduledOps) &&
+            !isLayoutOnlyOp(nextOp)) {
           if (auto frontier =
                   findHeavySiblingFrontier(nextOp, unScheduledOps)) {
             if (isLgSupport(frontier) == flag_sort_local_ops) {
