@@ -115,9 +115,22 @@ done
 # remove docs
 rm -rf ${release_archive}/docs
 
-# remove compile-time linker symlink (runtime needs .so.9 and .so.9.8.3296)
-# The symlink chain is preserved by CMakeLists.txt cp -a, so no .so removal needed
 rm ${release_archive}/lib/*.a
+rm -f ${release_archive}/lib/*.bak
+
+# bdist_wheel dereferences every symlink into a FULL copy inside the .whl.
+# libortools is an internal compiler dependency only: every DT_NEEDED uses the
+# SONAME libortools.so.9 (readelf-verified), and no user-facing sample/capi/
+# customlayer code links -lortools. Collapse the 3-name symlink chain into the
+# single SONAME file to avoid shipping 3 identical 40MB copies (~30MB zip saved).
+# NOTE: libbmrt.so / libbmlib.so linker aliases are KEPT on purpose: the wheel
+# is a development environment and user apps compile with -lbmrt -lbmlib,
+# which requires the unversioned linker names to exist in $TPUC_ROOT/lib.
+rm -f ${release_archive}/lib/libortools.so
+if compgen -G "${release_archive}/lib/libortools.so.9.*" > /dev/null; then
+    rm -f ${release_archive}/lib/libortools.so.9
+    mv ${release_archive}/lib/libortools.so.9.* ${release_archive}/lib/libortools.so.9
+fi
 
 # collect_oneDNN_dependence
 cp -L /usr/local/lib/libdnnl.so.3 ${release_archive}/lib/third_party/
